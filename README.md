@@ -37,14 +37,18 @@ Download the app for your platform:
 git clone https://github.com/lakotafox/Foxstreaming-.git foxstream
 cd foxstream
 
-# Install dependencies
+# Start everything (web UI + proxy + worker) through the desktop wrapper
+cd electron-app
 npm install
-
-# Start all services
-npm run dev
+npm start
 ```
 
-Then open [http://localhost:3006](http://localhost:3006)
+On first launch it asks for your TMDB API key, then installs dependencies and
+starts all three services. The app opens [http://localhost:3006](http://localhost:3006).
+
+To run only the web UI (no local proxy/worker), use `npm install && npm run dev`
+in the root folder with a `.env.local` (see [Configuration](#️-configuration));
+it serves on [http://localhost:3000](http://localhost:3000).
 
 ## 🏗️ How It Works
 
@@ -119,10 +123,25 @@ Output files appear in `electron-app/dist/`
 
 ## ⚙️ Configuration
 
-Create `.env.local` in the root folder:
+**Desktop app:** nothing to set up by hand. The first launch asks for your TMDB
+API key and stores it (plus a generated key shared by the local proxy and
+worker) in `config.json` in the app's data folder:
+
+| Platform | Location |
+|----------|----------|
+| Mac | `~/Library/Application Support/foxstream/config.json` |
+| Windows | `%APPDATA%\foxstream\config.json` |
+| Linux | `~/.config/foxstream/config.json` |
+
+Delete that file to be asked for the key again.
+
+**Web UI only (`npm run dev`):** create `.env.local` in the root folder:
 
 ```env
 NEXT_PUBLIC_TMDB_API_KEY=your_key_here
+# Needed for playback; point these at your own worker
+NEXT_PUBLIC_CF_STREAM_PROXY_URL=http://localhost:8787/stream
+NEXT_PUBLIC_CF_TV_PROXY_URL=http://localhost:8787
 ```
 
 Get a free API key at [themoviedb.org](https://www.themoviedb.org/settings/api)

@@ -30,6 +30,8 @@
     "files": [
       "main.js",
       "preload.js",
+      "loading.html",
+      "setup.html",
       "assets/**/*"
     ],
     "extraResources": [
@@ -41,26 +43,37 @@
           "!electron-app/**",
           "!node_modules/**",
           "!.next/**",
-          "!.git/**"
+          "!.git/**",
+          "!**/node_modules/**",
+          "!**/.wrangler/**",
+          "!**/.env*",
+          "!**/.dev.vars"
         ]
       }
     ],
     "mac": {
       "category": "public.app-category.entertainment",
-      "icon": "assets/icon.icns",
-      "target": ["dmg", "zip"]
+      "target": [
+        "dmg",
+        "zip"
+      ]
     },
     "win": {
-      "icon": "assets/icon.ico",
-      "target": ["nsis", "portable"]
+      "target": [
+        "nsis",
+        "portable"
+      ]
     },
     "linux": {
-      "icon": "assets/icon.png",
-      "target": ["AppImage", "deb"]
+      "target": [
+        "AppImage",
+        "deb"
+      ]
     },
     "nsis": {
       "oneClick": true,
       "allowToChangeInstallationDirectory": false
-    }
+    },
+    "icon": "assets/icon.png"
   }
 }

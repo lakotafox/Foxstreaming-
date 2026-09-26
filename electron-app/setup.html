@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <title>FoxStream Setup</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: linear-gradient(135deg, #0f0f23 0%, #1a1a2e 50%, #16213e 100%);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      color: white;
+    }
+
+    .container { width: 100%; max-width: 420px; padding: 2rem; }
+
+    h1 {
+      font-size: 1.6rem;
+      margin-bottom: 0.5rem;
+      background: linear-gradient(135deg, #ff6b35 0%, #f7931e 50%, #ffcc00 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    p { color: rgba(255, 255, 255, 0.7); line-height: 1.5; margin-bottom: 1rem; font-size: 0.95rem; }
+
+    a { color: #f7931e; }
+
+    input {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.06);
+      color: white;
+      font-size: 0.95rem;
+      margin-bottom: 1rem;
+    }
+
+    input:focus { outline: none; border-color: #f7931e; }
+
+    button {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      border: none;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #ff6b35 0%, #f7931e 100%);
+      color: white;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button:disabled { opacity: 0.6; cursor: default; }
+
+    .error { color: #ff6b6b; min-height: 1.5rem; margin-top: 0.75rem; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Welcome to FoxStream</h1>
+    <p>
+      FoxStream needs a free TMDB API key to load movie and TV info.
+      Create one at
+      <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noreferrer">themoviedb.org/settings/api</a>
+      and paste the <strong>API Key</strong> (not the Read Access Token) below.
+    </p>
+    <form id="form">
+      <input id="key" type="text" placeholder="TMDB API Key" autocomplete="off" spellcheck="false" autofocus>
+      <button id="save" type="submit">Save and start</button>
+    </form>
+    <div class="error" id="error"></div>
+  </div>
+
+  <script>
+    const form = document.getElementById('form');
+    const input = document.getElementById('key');
+    const button = document.getElementById('save');
+    const error = document.getElementById('error');
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      error.textContent = '';
+      button.disabled = true;
+      button.textContent = 'Checking key...';
+      try {
+        const result = await window.foxstream.saveTmdbKey(input.value);
+        if (!result.ok) error.textContent = result.error;
+      } catch (err) {
+        error.textContent = String(err && err.message || err);
+      } finally {
+        button.disabled = false;
+        button.textContent = 'Save and start';
+      }
+    });
+  </script>
+</body>
+</html>

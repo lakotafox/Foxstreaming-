@@ -1,6 +1,8 @@
-// Preload script - runs before web content loads
-// Currently minimal, but can expose APIs to renderer if needed
+// Preload script - runs before web content loads.
+// Exposes the one call the first-run setup window needs.
 
-window.addEventListener('DOMContentLoaded', () => {
-  console.log('FoxStream loaded');
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('foxstream', {
+  saveTmdbKey: (key) => ipcRenderer.invoke('foxstream:save-tmdb-key', key)
 });
