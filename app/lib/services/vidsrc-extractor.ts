@@ -19,12 +19,16 @@
  * Cost: ~$2-3 per 1000 solves at https://capsolver.com
  */
 
+import { extractCurrentVidSrcStreams } from './vidsrc-current-extractor';
+
 interface StreamSource {
   quality: string;
   title: string;
   url: string;
   type: 'hls';
   referer: string;
+  headers?: Record<string, string>;
+  refreshBeforeUse?: boolean;
   requiresSegmentProxy: boolean;
   status?: 'working' | 'down';
 }
@@ -376,6 +380,10 @@ export async function extractVidSrcStreams(
   }
 
   console.log(`[VidSrc] Extracting streams for ${type} ID ${tmdbId}...`);
+
+  const current = await extractCurrentVidSrcStreams(tmdbId, type, season, episode);
+  if (current.success) return current;
+  console.warn('[VidSrc] Current player unavailable:', current.error);
 
   // Try each embed domain until one works
   let lastError = '';

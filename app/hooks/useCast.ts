@@ -85,6 +85,11 @@ const isChrome = () => {
   return /chrome/i.test(navigator.userAgent) && !/edge|edg/i.test(navigator.userAgent);
 };
 
+const isElectron = () => {
+  if (typeof window === 'undefined') return false;
+  return !!(window as any).electronAPI || /electron/i.test(navigator.userAgent);
+};
+
 // Google Cast Application ID - use default media receiver for HLS
 const CAST_APP_ID = 'CC1AD845'; // Default Media Receiver
 
@@ -394,6 +399,17 @@ export function useCast(options: UseCastOptions = {}) {
 
     // Clear previous error
     setState(prev => ({ ...prev, lastError: null }));
+
+    // Electron: browser casting APIs don't work — show platform-specific screen mirroring instructions
+    if (isElectron()) {
+      const isMac = /mac/i.test(navigator.platform);
+      const error = isMac
+        ? 'To cast to your TV, use AirPlay from Control Center:\n\n1. Click the Screen Mirroring icon in your menu bar (or open Control Center)\n2. Select your Apple TV or AirPlay-compatible TV\n3. Your entire screen will be mirrored'
+        : 'To cast to your TV, use wireless display:\n\n1. Press Win + K on your keyboard\n2. Select your TV from the list\n3. Choose "Duplicate" to mirror your screen';
+      setState(prev => ({ ...prev, lastError: error }));
+      onErrorRef.current?.(error);
+      return false;
+    }
 
     // Log detailed state for debugging
     const castSDKAvailable = window.chrome?.cast?.isAvailable || false;

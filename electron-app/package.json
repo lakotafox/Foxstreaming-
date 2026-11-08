@@ -1,6 +1,6 @@
 {
   "name": "foxstream",
-  "version": "1.0.0",
+  "version": "3.1.1",
   "description": "FoxStream - Stream movies, TV shows, and live sports",
   "main": "main.js",
   "scripts": {
@@ -30,9 +30,15 @@
     "files": [
       "main.js",
       "preload.js",
+      "local-proxy.js",
+      "loading.html",
       "assets/**/*"
     ],
     "extraResources": [
+      {
+        "from": "local-proxy.js",
+        "to": "local-proxy.js"
+      },
       {
         "from": "../",
         "to": "app",
@@ -43,6 +49,18 @@
           "!.next/**",
           "!.git/**"
         ]
+      },
+      {
+        "from": "node-runtime/node-arm64",
+        "to": "node-runtime/node-arm64"
+      },
+      {
+        "from": "node-runtime/node-x64",
+        "to": "node-runtime/node-x64"
+      },
+      {
+        "from": "node-runtime/node-win-x64",
+        "to": "node-runtime/node-win-x64"
       }
     ],
     "mac": {

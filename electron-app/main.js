@@ -1,8 +1,12 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, shell, ipcMain } = require('electron');
 const { spawn, exec, execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const treeKill = require('tree-kill');
+const os = require('os');
+
+// Enable audio track switching for multi-language MP4s
+app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks');
 
 // Track running processes
 let mainWindow = null;
@@ -19,24 +23,60 @@ function log(msg) {
   console.log(`[FoxStream] ${new Date().toISOString()} - ${msg}`);
 }
 
-// Get full PATH including common Node.js locations
+// Get bundled Node.js path
+function getBundledNodePath() {
+  if (app.isPackaged) {
+    const arch = os.arch(); // 'arm64' or 'x64'
+    const platform = os.platform(); // 'darwin', 'win32', 'linux'
+
+    let nodePath;
+    if (platform === 'win32') {
+      nodePath = path.join(process.resourcesPath, 'node-runtime', 'node-win-x64');
+    } else {
+      nodePath = path.join(process.resourcesPath, 'node-runtime', `node-${arch}`, 'bin');
+    }
+
+    if (fs.existsSync(nodePath)) {
+      log(`Using bundled Node.js: ${nodePath}`);
+      return nodePath;
+    }
+  }
+  return null;
+}
+
+// Get full PATH including bundled Node.js
 function getEnhancedPath() {
-  const home = process.env.HOME || '';
-  const additionalPaths = [
-    '/usr/local/bin',
-    '/opt/homebrew/bin',
-    `${home}/.nvm/versions/node/v20.19.5/bin`,
-    `${home}/.nvm/versions/node/v18.20.0/bin`,
-    `${home}/.nvm/versions/node/v22.12.0/bin`,
-    `${home}/.volta/bin`,
-    `${home}/.fnm/current/bin`,
-    `${home}/.local/bin`,
-    '/usr/bin',
-    '/bin'
-  ];
+  const home = process.env.HOME || process.env.USERPROFILE || '';
+  const bundledNode = getBundledNodePath();
+  const isWindows = os.platform() === 'win32';
+  const pathSep = isWindows ? ';' : ':';
+
+  let additionalPaths;
+  if (isWindows) {
+    additionalPaths = [
+      ...(bundledNode ? [bundledNode] : []),
+      `${home}\\AppData\\Roaming\\npm`,
+      'C:\\Program Files\\nodejs',
+      'C:\\Program Files (x86)\\nodejs'
+    ];
+  } else {
+    additionalPaths = [
+      ...(bundledNode ? [bundledNode] : []),
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+      `${home}/.nvm/versions/node/v20.19.5/bin`,
+      `${home}/.nvm/versions/node/v18.20.0/bin`,
+      `${home}/.nvm/versions/node/v22.12.0/bin`,
+      `${home}/.volta/bin`,
+      `${home}/.fnm/current/bin`,
+      `${home}/.local/bin`,
+      '/usr/bin',
+      '/bin'
+    ];
+  }
 
   const currentPath = process.env.PATH || '';
-  return [...additionalPaths, ...currentPath.split(':')].join(':');
+  return [...additionalPaths, ...currentPath.split(pathSep)].join(pathSep);
 }
 
 // Get bundled app source
@@ -87,7 +127,7 @@ function getEnhancedEnv(extra = {}) {
 async function setupAppDirectory() {
   const bundledPath = getBundledAppPath();
   const versionFile = path.join(USER_DATA_DIR, '.version');
-  const currentVersion = '1.0.0';
+  const currentVersion = '3.1.1';
 
   // Check if we need to copy/update
   let needsCopy = !fs.existsSync(USER_DATA_DIR);
@@ -202,6 +242,32 @@ function startService(name, cmd, args, cwd, env = {}) {
   return proc;
 }
 
+// Kill processes on specific ports (cleanup leftover processes)
+function killPort(port) {
+  try {
+    const result = execSync(`lsof -ti :${port} 2>/dev/null || true`, { encoding: 'utf8' });
+    const pids = result.trim().split('\n').filter(p => p);
+    for (const pid of pids) {
+      try {
+        process.kill(parseInt(pid), 'SIGKILL');
+        log(`Killed leftover process on port ${port} (PID: ${pid})`);
+      } catch (e) {
+        // Process might already be dead
+      }
+    }
+  } catch (e) {
+    // Ignore errors
+  }
+}
+
+// Cleanup any leftover processes from previous runs
+function cleanupOnStartup() {
+  log('Cleaning up leftover processes...');
+  killPort(PORTS.nextjs);  // 3006
+  killPort(PORTS.worker);  // 8787
+  killPort(PORTS.proxy);   // 3001
+}
+
 // Stop all services
 async function stopAll() {
   log('Stopping all services...');
@@ -209,12 +275,16 @@ async function stopAll() {
     if (proc?.pid) {
       log(`Stopping ${name}...`);
       try {
-        treeKill(proc.pid, 'SIGTERM');
+        treeKill(proc.pid, 'SIGKILL');  // Use SIGKILL for guaranteed termination
       } catch (e) {
         log(`Error stopping ${name}: ${e.message}`);
       }
     }
   }
+  // Also kill by port as backup
+  killPort(PORTS.nextjs);
+  killPort(PORTS.worker);
+  killPort(PORTS.proxy);
 }
 
 // Update loading window status
@@ -247,14 +317,20 @@ async function startAllServices() {
       await waitForPort(PORTS.proxy, 30000).catch((e) => log(`Proxy timeout: ${e.message}`));
     }
 
-    // Start worker
-    const workerDir = path.join(appDir, 'cloudflare-proxy');
-    if (fs.existsSync(workerDir)) {
-      await installDependencies(workerDir, 'Worker');
-      startService('worker', 'npx', [
-        'wrangler', 'dev', '--local', '--port', PORTS.worker.toString()
-      ], workerDir);
-      await waitForPort(PORTS.worker, 45000).catch((e) => log(`Worker timeout: ${e.message}`));
+    // Start local proxy (lightweight, no wrangler needed - starts instantly!)
+    const proxyScript = app.isPackaged
+      ? path.join(process.resourcesPath, 'local-proxy.js')
+      : path.join(__dirname, 'local-proxy.js');
+
+    if (fs.existsSync(proxyScript)) {
+      log(`Starting local proxy from: ${proxyScript}`);
+      updateLoadingStatus('Starting stream proxy...');
+      startService('local-proxy', 'node', [proxyScript], path.dirname(proxyScript), {
+        PROXY_PORT: PORTS.worker.toString()
+      });
+      await waitForPort(PORTS.worker, 10000).catch((e) => log(`Proxy timeout: ${e.message}`));
+    } else {
+      log(`Warning: local-proxy.js not found at ${proxyScript}`);
     }
 
     // Start Next.js
@@ -301,7 +377,8 @@ function createMainWindow() {
     backgroundColor: '#0f0f23',
     webPreferences: {
       nodeIntegration: false,
-      contextIsolation: true
+      contextIsolation: true,
+      preload: path.join(__dirname, 'preload.js')
     },
     titleBarStyle: 'hiddenInset',
     show: false
@@ -319,10 +396,19 @@ function createMainWindow() {
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
+// IPC: Open external URLs
+ipcMain.handle('open-external', async (event, url) => {
+  log(`Opening external URL: ${url}`);
+  return shell.openExternal(url);
+});
+
 // App ready
 app.whenReady().then(async () => {
   log('Starting FoxStream...');
   log(`PATH: ${getEnhancedPath()}`);
+
+  // Clean up any leftover processes from previous runs
+  cleanupOnStartup();
 
   createLoadingWindow();
 
@@ -333,8 +419,7 @@ app.whenReady().then(async () => {
   } else {
     dialog.showErrorBox('FoxStream Error',
       'Failed to start services.\n\n' +
-      'Make sure you have Node.js installed:\n' +
-      'https://nodejs.org/\n\n' +
+      'Please try restarting the app.\n\n' +
       `Logs: ${app.getPath('userData')}`
     );
     app.quit();

@@ -1,10 +1,11 @@
 /**
  * Stream Extract API - Multi-Provider Stream Extraction
- * 
+ *
  * Provider Priority:
+ * - If Real-Debrid key provided: RD (4K/Premium) → Free providers as fallback
  * - For ANIME content: AnimeKai (PRIMARY) → Videasy (fallback)
  * - For other content: VidSrc (PRIMARY) → Flixer → 1movies → Videasy → SmashyStream → MultiMovies → MultiEmbed
- * 
+ *
  * GET /api/stream/extract?tmdbId=550&type=movie
  * GET /api/stream/extract?tmdbId=1396&type=tv&season=1&episode=1
  * GET /api/stream/extract?tmdbId=507089&type=movie&provider=videasy
@@ -14,6 +15,7 @@
  * GET /api/stream/extract?tmdbId=507089&type=movie&provider=1movies
  * GET /api/stream/extract?tmdbId=507089&type=movie&provider=smashystream
  * GET /api/stream/extract?tmdbId=507089&type=movie&provider=multimovies
+ * GET /api/stream/extract?tmdbId=507089&type=movie&provider=realdebrid&rdKey=xxx
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -25,8 +27,30 @@ import { extractMultiEmbedStreams, fetchMultiEmbedSourceByName, MULTI_EMBED_ENAB
 import { extractSmashyStreamStreams, fetchSmashyStreamSourceByName, SMASHYSTREAM_ENABLED } from '@/app/lib/services/smashystream-extractor';
 import { extractMultiMoviesStreams, fetchMultiMoviesSourceByName, MULTIMOVIES_ENABLED } from '@/app/lib/services/multimovies-extractor';
 import { extractFlixerStreams, fetchFlixerSourceByName, FLIXER_ENABLED } from '@/app/lib/services/flixer-extractor';
+import { extractRealDebridStreams } from '@/app/lib/services/realdebrid-extractor';
 import { performanceMonitor } from '@/app/lib/utils/performance-monitor';
 import { getStreamProxyUrl, getAnimeKaiProxyUrl, isMegaUpCdnUrl, is1moviesCdnUrl, isAnimeKaiSource } from '@/app/lib/proxy-config';
+
+// ============================================================================
+// TMDB IMDB ID LOOKUP
+// ============================================================================
+async function getImdbId(tmdbId: string, type: 'movie' | 'tv'): Promise<string | null> {
+  const apiKey = process.env.NEXT_PUBLIC_TMDB_API_KEY;
+  if (!apiKey) return null;
+
+  try {
+    const response = await fetch(
+      `https://api.themoviedb.org/3/${type}/${tmdbId}/external_ids?api_key=${apiKey}`
+    );
+
+    if (!response.ok) return null;
+
+    const data = await response.json();
+    return data.imdb_id || null;
+  } catch {
+    return null;
+  }
+}
 
 // Node.js runtime (default) - required for fetch
 
@@ -264,13 +288,16 @@ export async function GET(request: NextRequest) {
     }
     
     // Validate provider (whitelist)
-    const validProviders = ['auto', 'animekai', 'vidsrc', 'flixer', '1movies', 'videasy', 'smashystream', 'multimovies', 'multiembed'];
+    const validProviders = ['auto', 'animekai', 'vidsrc', 'flixer', '1movies', 'videasy', 'smashystream', 'multimovies', 'multiembed', 'realdebrid'];
     if (!validProviders.includes(provider)) {
       return NextResponse.json(
         { error: `Invalid provider. Must be one of: ${validProviders.join(', ')}` },
         { status: 400 }
       );
     }
+
+    // Real-Debrid API key (passed from client-side localStorage)
+    const rdKey = searchParams.get('rdKey');
     
     // Validate source name if provided (prevent injection)
     if (sourceName && (sourceName.length > 100 || /[<>\"']/.test(sourceName))) {
@@ -359,6 +386,7 @@ export async function GET(request: NextRequest) {
           url: maybeProxyUrl(source, usedProvider),
           directUrl: source.url,
           referer: source.referer,
+          headers: 'headers' in source ? source.headers : undefined,
           type: source.type,
           requiresSegmentProxy: source.requiresSegmentProxy,
           status: 'working',
@@ -410,7 +438,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Only use cache if it has valid sources with URLs
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL && cached.sources.length > 0 && cached.sources[0]?.url) {
+    if (cached && !cached.sources.some((source: any) => source.refreshBeforeUse) && Date.now() - cached.timestamp < CACHE_TTL && cached.sources.length > 0 && cached.sources[0]?.url) {
       console.log(`[EXTRACT] Cache hit (${cached.hits} hits)`);
 
       // Update cache stats
@@ -427,6 +455,7 @@ export async function GET(request: NextRequest) {
         url: maybeProxyUrl(source, provider),
         directUrl: source.url || '',
         referer: source.referer,
+          headers: 'headers' in source ? source.headers : undefined,
         type: source.type,
         requiresSegmentProxy: source.requiresSegmentProxy,
         status: source.status || 'working',
@@ -461,6 +490,7 @@ export async function GET(request: NextRequest) {
         url: maybeProxyUrl(source, provider),
         directUrl: source.url || '',
         referer: source.referer,
+          headers: 'headers' in source ? source.headers : undefined,
         type: source.type,
         requiresSegmentProxy: source.requiresSegmentProxy,
         status: source.status || 'working',
@@ -496,6 +526,49 @@ export async function GET(request: NextRequest) {
 
     // Create extraction based on provider preference
     const extractionPromise = (async () => {
+      // If Real-Debrid key is provided, try RD first for premium 4K sources
+      // Try RD regardless of requested provider - premium sources take priority
+      if (rdKey) {
+        console.log('[EXTRACT] Real-Debrid key provided, trying premium sources...');
+
+        // Get IMDB ID for Torrentio search
+        const imdbId = await getImdbId(tmdbId, type);
+
+        if (imdbId) {
+          console.log(`[EXTRACT] Got IMDB ID: ${imdbId}`);
+
+          try {
+            const rdResult = await extractRealDebridStreams(
+              imdbId,
+              tmdbId,
+              type,
+              rdKey,
+              season,
+              episode
+            );
+
+            if (rdResult.success && rdResult.sources.length > 0) {
+              console.log(`[EXTRACT] ✓ Real-Debrid: ${rdResult.sources.length} premium sources`);
+              return { sources: rdResult.sources, provider: 'realdebrid', hasRealDebrid: true };
+            }
+
+            console.log(`[EXTRACT] Real-Debrid: ${rdResult.error || 'No sources'}`);
+          } catch (rdError) {
+            console.warn('[EXTRACT] Real-Debrid error:', rdError instanceof Error ? rdError.message : rdError);
+          }
+        } else {
+          console.log('[EXTRACT] Could not get IMDB ID, skipping Real-Debrid');
+        }
+
+        // If explicitly requesting realdebrid, don't fall back
+        if (provider === 'realdebrid') {
+          throw new Error('Real-Debrid: No premium sources available');
+        }
+
+        // Otherwise fall through to free providers
+        console.log('[EXTRACT] Falling back to free providers...');
+      }
+
       // If explicitly requesting animekai, use it directly (no fallback to preserve tab separation)
       if (provider === 'animekai') {
         console.log('[EXTRACT] Using AnimeKai (explicit request)...');
@@ -829,14 +902,14 @@ export async function GET(request: NextRequest) {
       evictOldestCacheEntry();
 
       // Only cache if we have valid sources with URLs
-      if (sources.length > 0 && sources[0]?.url) {
+      if (sources.length > 0 && sources[0]?.url && !sources.some((source: any) => source.refreshBeforeUse)) {
         cache.set(cacheKey, {
           sources,
           timestamp: Date.now(),
           hits: 1
         });
       } else {
-        console.log(`[EXTRACT] Not caching - no valid sources with URLs`);
+        console.log(`[EXTRACT] Not caching - sources unavailable or require fresh resolution`);
       }
 
       const executionTime = Date.now() - startTime;
@@ -858,6 +931,7 @@ export async function GET(request: NextRequest) {
         url: maybeProxyUrl(source, usedProvider),
         directUrl: source.url || '',
         referer: source.referer,
+          headers: 'headers' in source ? source.headers : undefined,
         type: source.type,
         requiresSegmentProxy: source.requiresSegmentProxy,
         status: source.status || 'working',

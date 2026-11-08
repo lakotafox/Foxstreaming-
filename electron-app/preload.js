@@ -1,6 +1,5 @@
-// Preload script - runs before web content loads
-// Currently minimal, but can expose APIs to renderer if needed
+const { contextBridge, ipcRenderer } = require('electron');
 
-window.addEventListener('DOMContentLoaded', () => {
-  console.log('FoxStream loaded');
+contextBridge.exposeInMainWorld('electronAPI', {
+  openExternal: (url) => ipcRenderer.invoke('open-external', url),
 });

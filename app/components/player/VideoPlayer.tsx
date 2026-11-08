@@ -21,6 +21,7 @@ import {
   type PlayerPreferences,
 } from '@/lib/utils/player-preferences';
 import { getProviderSettings, saveProviderSettings, recordSuccessfulProvider, getLastSuccessfulProvider, SYNC_DATA_CHANGED_EVENT } from '@/lib/sync';
+import { getRealDebridKey } from '@/lib/utils/realdebrid-preferences';
 
 // Type alias for anime audio preference
 type AnimeAudioPreference = 'sub' | 'dub';
@@ -58,7 +59,7 @@ function CopyUrlButton({ url }: { url: string }) {
       onClick={handleCopy} 
       className={`${styles.btn} ${copied ? styles.active : ''}`}
       data-player-control="copy-url"
-      title="Copy stream URL for external player (VLC, mpv, etc.)"
+      title="Copy stream URL for external player"
     >
       {copied ? (
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -226,18 +227,29 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
     return () => window.removeEventListener(SYNC_DATA_CHANGED_EVENT, handleSyncDataChanged);
   }, []);
   
-  const [provider, setProvider] = useState('vidsrc'); // Default to VidSrc (primary provider)
-  const [menuProvider, setMenuProvider] = useState('vidsrc');
+  const [provider, setProvider] = useState('flixer'); // Default to Flixer (VidSrc disabled - protection changed Feb 2026)
+  const [menuProvider, setMenuProvider] = useState('flixer');
   const [showServerMenu, setShowServerMenu] = useState(false);
   const [sourcesCache, setSourcesCache] = useState<Record<string, any[]>>({});
   const [loadingProviders, setLoadingProviders] = useState<Record<string, boolean>>({});
   const [isCastOverlayVisible, setIsCastOverlayVisible] = useState(false);
+
+  // Premium (Real-Debrid) progress state for SSE streaming
+  const [premiumProgress, setPremiumProgress] = useState<{
+    isLoading: boolean;
+    status: string;
+    progress: number;
+    quality?: string;
+    torrentName?: string;
+    isCached?: boolean;
+  } | null>(null);
+  const premiumAbortControllerRef = useRef<AbortController | null>(null);
   const [castError, setCastError] = useState<string | null>(null);
   const [showCastTips, setShowCastTips] = useState(false); // Cast Tips modal
   const castErrorTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const [providerAvailability, setProviderAvailability] = useState<Record<string, boolean>>({
-    vidsrc: true, // VidSrc is the primary provider for movies and TV shows
-    flixer: true, // Flixer as secondary fallback (via RPI residential proxy)
+    vidsrc: false, // VidSrc DISABLED - protection changed Feb 2026, broken on original Flyx too
+    flixer: true, // Flixer as primary provider (WASM bundled in CF Worker)
     '1movies': true, // 1movies - fully reverse-engineered, no Puppeteer needed
     videasy: true, // Videasy as fallback provider with multi-language support
     animekai: true, // Anime-specific provider - auto-selected for anime content
@@ -561,6 +573,15 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
         params.append('malTitle', malTitle);
       }
 
+      // Only pass Real-Debrid key when explicitly requesting premium sources
+      // For free providers (vidsrc, flixer, videasy, etc.), don't pass rdKey so we get their sources
+      if (providerName === 'realdebrid') {
+        const rdKey = getRealDebridKey();
+        if (rdKey) {
+          params.append('rdKey', rdKey);
+        }
+      }
+
       console.log(`[VideoPlayer] Fetching sources for ${providerName}:`, `/api/stream/extract?${params}`);
 
       const response = await fetch(`/api/stream/extract?${params}`, {
@@ -588,6 +609,29 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
       if (sources.length > 0) {
         const actualProvider = data.provider || providerName;
         console.log(`[VideoPlayer] Found ${sources.length} sources for ${providerName} (actual: ${actualProvider})`);
+
+        // Special handling for Real-Debrid premium sources
+        // RD sources should always be cached under 'realdebrid' and shown in Premium tab
+        if (actualProvider === 'realdebrid') {
+          console.log(`[VideoPlayer] 🌟 Found ${sources.length} Real-Debrid premium 4K sources!`);
+          setSourcesCache(prev => ({
+            ...prev,
+            realdebrid: sources
+          }));
+
+          // Auto-switch to Premium tab and play RD source
+          setProvider('realdebrid');
+          setMenuProvider('realdebrid');
+          setAvailableSources(sources);
+          setCurrentSourceIndex(0);
+
+          // Set the stream URL to start playing
+          if (sources[0]?.url) {
+            setStreamUrl(sources[0].url);
+          }
+
+          return sources;
+        }
 
         // IMPORTANT: Only cache sources if they're from the requested provider
         // If the API fell back to a different provider, don't show those sources in this tab
@@ -650,6 +694,134 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
     }
   };
 
+  // Fetch premium sources with SSE progress streaming
+  // This shows "Downloading 4K: 45%..." and lets user cancel
+  const fetchPremiumSourcesWithProgress = useCallback(async (): Promise<any[] | null> => {
+    const rdKey = getRealDebridKey();
+    if (!rdKey) return null;
+
+    // Cancel any existing premium fetch
+    if (premiumAbortControllerRef.current) {
+      premiumAbortControllerRef.current.abort();
+    }
+
+    const abortController = new AbortController();
+    premiumAbortControllerRef.current = abortController;
+
+    // Start loading state
+    setPremiumProgress({
+      isLoading: true,
+      status: 'connecting',
+      progress: 0,
+      torrentName: 'Connecting to Real-Debrid...',
+    });
+    setLoadingProviders(prev => ({ ...prev, realdebrid: true }));
+
+    try {
+      const params = new URLSearchParams({
+        tmdbId,
+        type: mediaType,
+        rdKey,
+      });
+
+      if (mediaType === 'tv' && season && episode) {
+        params.append('season', season.toString());
+        params.append('episode', episode.toString());
+      }
+
+      const response = await fetch(`/api/stream/extract-premium?${params}`, {
+        signal: abortController.signal,
+      });
+
+      if (!response.ok) {
+        throw new Error('Failed to connect to premium stream');
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error('No response body');
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sources: any[] = [];
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+
+        // Parse SSE events
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || ''; // Keep incomplete line in buffer
+
+        let currentEvent = '';
+        for (const line of lines) {
+          if (line.startsWith('event: ')) {
+            currentEvent = line.slice(7);
+          } else if (line.startsWith('data: ')) {
+            try {
+              const data = JSON.parse(line.slice(6));
+
+              if (currentEvent === 'progress') {
+                setPremiumProgress({
+                  isLoading: true,
+                  status: data.status,
+                  progress: data.progress || 0,
+                  quality: data.quality,
+                  torrentName: data.torrentName,
+                  isCached: data.isCached,
+                });
+              } else if (currentEvent === 'done') {
+                sources = data.sources || [];
+                console.log(`[VideoPlayer] Premium sources received: ${sources.length}`);
+              } else if (currentEvent === 'error') {
+                throw new Error(data.message || 'Premium stream failed');
+              } else if (currentEvent === 'cancelled') {
+                console.log('[VideoPlayer] Premium fetch cancelled');
+                return null;
+              }
+            } catch (e) {
+              if (e instanceof SyntaxError) {
+                // Ignore JSON parse errors for incomplete data
+              } else {
+                throw e;
+              }
+            }
+          }
+        }
+      }
+
+      if (sources.length > 0) {
+        // Cache the sources
+        setSourcesCache(prev => ({ ...prev, realdebrid: sources }));
+        return sources;
+      }
+
+      return null;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        console.log('[VideoPlayer] Premium fetch aborted by user');
+        return null;
+      }
+      console.error('[VideoPlayer] Premium fetch error:', error);
+      return null;
+    } finally {
+      setPremiumProgress(null);
+      setLoadingProviders(prev => ({ ...prev, realdebrid: false }));
+      premiumAbortControllerRef.current = null;
+    }
+  }, [tmdbId, mediaType, season, episode]);
+
+  // Cancel premium fetch
+  const cancelPremiumFetch = useCallback(() => {
+    if (premiumAbortControllerRef.current) {
+      premiumAbortControllerRef.current.abort();
+      premiumAbortControllerRef.current = null;
+    }
+    setPremiumProgress(null);
+    setLoadingProviders(prev => ({ ...prev, realdebrid: false }));
+  }, []);
+
   // Helper function to fetch from a specific provider
   // No pre-flight validation - let HLS.js handle it with automatic fallback
   const fetchFromProvider = async (providerName: string): Promise<{ sources: any[], provider: string } | null> => {
@@ -708,6 +880,16 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
     }
     if (malTitle) {
       params.append('malTitle', malTitle);
+    }
+
+    // Use SSE endpoint for Real-Debrid to show progress
+    if (providerName === 'realdebrid') {
+      console.log(`[VideoPlayer] Using SSE endpoint for Real-Debrid premium sources`);
+      const sources = await fetchPremiumSourcesWithProgress();
+      if (sources && sources.length > 0) {
+        return { sources, provider: 'realdebrid' };
+      }
+      return null;
     }
 
     console.log(`[VideoPlayer] Fetching from ${providerName}...${malId ? ` (malId=${malId})` : ''}`);
@@ -799,9 +981,9 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
 
     const initializePlayer = async () => {
       // First fetch provider availability
-      // NOTE: VidSrc is the primary provider
+      // NOTE: Flixer is the primary provider (VidSrc disabled Feb 2026)
       let availability: Record<string, boolean> = {
-        vidsrc: true,
+        vidsrc: false, // DISABLED - protection changed Feb 2026
         flixer: true,
         '1movies': true,
         videasy: true,
@@ -812,7 +994,7 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
         const res = await fetch('/api/providers');
         const data = await res.json();
         availability = {
-          vidsrc: data.providers?.vidsrc?.enabled ?? true,
+          vidsrc: false, // DISABLED - protection changed Feb 2026, don't enable from API
           flixer: data.providers?.flixer?.enabled ?? true,
           '1movies': data.providers?.['1movies']?.enabled ?? true,
           videasy: data.providers?.videasy?.enabled ?? true,
@@ -881,11 +1063,11 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
       }
       
       // Add any remaining available providers not in user's order
-      // For anime: prioritize videasy as fallback (other providers don't work well for anime)
-      // For non-anime: vidsrc is primary
-      const allProviders = isAnime 
-        ? ['animekai', 'videasy', 'vidsrc', 'flixer', '1movies']
-        : ['vidsrc', 'flixer', '1movies', 'videasy', 'animekai'];
+      // For anime: prioritize AnimeKai then Videasy
+      // For non-anime: Flixer is primary (VidSrc disabled Feb 2026)
+      const allProviders = isAnime
+        ? ['animekai', 'videasy', 'flixer', '1movies']
+        : ['flixer', '1movies', 'videasy', 'animekai'];
       for (const providerName of allProviders) {
         if (providerOrder.includes(providerName)) continue;
         if (disabledProviders.has(providerName)) continue;
@@ -893,11 +1075,18 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
         providerOrder.push(providerName);
       }
 
+      // Add Real-Debrid as first option if key exists (premium 4K priority)
+      const rdKey = getRealDebridKey();
+      if (rdKey && !isAnime) {
+        providerOrder.unshift('realdebrid');
+        console.log(`[VideoPlayer] Real-Debrid key found - adding premium 4K as first option`);
+      }
+
       console.log(`[VideoPlayer] Provider order: ${providerOrder.join(' → ')} (isAnime=${isAnime}, animekai=${availability.animekai})`);
 
       // Try each provider in order until one works
       let result: { sources: any[], provider: string } | null = null;
-      
+
       for (const providerName of providerOrder) {
         result = await fetchFromProvider(providerName);
         if (result) {
@@ -1043,11 +1232,31 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
 
     const video = videoRef.current;
     console.log('[VideoPlayer] Initializing HLS with URL:', streamUrl);
-    
+
     // Reset source confirmation flag for new stream
     sourceConfirmedWorkingRef.current = false;
 
-    if (streamUrl.includes('.m3u8') || streamUrl.includes('stream-proxy') || streamUrl.includes('/stream/') || streamUrl.includes('/animekai')) {
+    // Get the current source to check its type
+    const currentSource = availableSources[currentSourceIndex];
+    const sourceType = currentSource?.type || 'hls';
+
+    console.log(`[VideoPlayer] Current source:`, currentSource);
+    console.log(`[VideoPlayer] Source type from source: ${currentSource?.type}, defaulted to: ${sourceType}`);
+
+    // Check if this is an HLS stream (not a direct MP4)
+    // MP4 sources (like Real-Debrid direct downloads) should use native video playback
+    const isHlsStream = sourceType === 'hls' && (
+      streamUrl.includes('.m3u8') ||
+      streamUrl.includes('stream-proxy') ||
+      streamUrl.includes('/stream/') ||
+      streamUrl.includes('/animekai') ||
+      streamUrl.includes('real-debrid.com') ||
+      streamUrl.includes('debrid.link')
+    );
+
+    console.log(`[VideoPlayer] Source type: ${sourceType}, isHlsStream: ${isHlsStream}, URL: ${streamUrl.substring(0, 80)}...`);
+
+    if (isHlsStream) {
       if (Hls.isSupported()) {
         const hls = new Hls({
           enableWorker: true,
@@ -1252,15 +1461,21 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                           provider: 'videasy',
                           source: sourceName,
                         });
-                        
+
                         if (mediaType === 'tv' && season && episode) {
                           params.append('season', season.toString());
                           params.append('episode', episode.toString());
                         }
-                        
+
+                        // Pass Real-Debrid key for premium sources
+                        const rdKeyFallback = getRealDebridKey();
+                        if (rdKeyFallback) {
+                          params.append('rdKey', rdKeyFallback);
+                        }
+
                         const response = await fetch(`/api/stream/extract?${params}`);
                         const data = await response.json();
-                        
+
                         if (data.sources && data.sources[0]?.url) {
                           console.log(`[VideoPlayer] ✓ ${sourceName} fetched successfully`);
                           
@@ -1373,8 +1588,30 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
         });
       }
     } else {
+      // Native video playback (for MP4/direct download sources like Real-Debrid)
+      console.log('[VideoPlayer] Using native video playback for direct source');
       video.src = streamUrl;
-      video.addEventListener('loadedmetadata', () => {
+
+      const handleLoadedMetadata = () => {
+        console.log('[VideoPlayer] Native video loaded, duration:', video.duration);
+        // Mark source as working
+        sourceConfirmedWorkingRef.current = true;
+        setIsLoading(false);
+
+        // Set resolution from source quality (e.g., "4K" -> "2160p", or use video dimensions)
+        const sourceQuality = currentSource?.quality || '';
+        if (sourceQuality.includes('4K') || sourceQuality.includes('2160')) {
+          setCurrentResolution('2160p (4K)');
+        } else if (sourceQuality.includes('1080')) {
+          setCurrentResolution('1080p');
+        } else if (sourceQuality.includes('720')) {
+          setCurrentResolution('720p');
+        } else if (video.videoHeight > 0) {
+          setCurrentResolution(`${video.videoHeight}p`);
+        } else {
+          setCurrentResolution(sourceQuality || 'Auto');
+        }
+
         // Restore playback position if switching sources
         if (pendingSeekTimeRef.current !== null && pendingSeekTimeRef.current > 0) {
           console.log('[VideoPlayer] Restoring position (native):', pendingSeekTimeRef.current);
@@ -1384,6 +1621,28 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
         // Restore playback speed if not default
         if (playbackSpeed !== 1) {
           video.playbackRate = playbackSpeed;
+        }
+        // Auto-select English audio track for Multi-language sources (Electron only)
+        const audioTracks = (video as any).audioTracks;
+        if (audioTracks && audioTracks.length > 1) {
+          console.log(`[VideoPlayer] Found ${audioTracks.length} audio tracks`);
+          let englishFound = false;
+          for (let i = 0; i < audioTracks.length; i++) {
+            const track = audioTracks[i];
+            console.log(`[VideoPlayer] Audio track ${i}: lang="${track.language}" label="${track.label}" enabled=${track.enabled}`);
+            if (!englishFound && (track.language === 'en' || track.language === 'eng' || /english/i.test(track.label))) {
+              track.enabled = true;
+              englishFound = true;
+              console.log(`[VideoPlayer] Auto-selected English audio track ${i}`);
+            } else {
+              track.enabled = false;
+            }
+          }
+          if (!englishFound) {
+            // No English track found — re-enable the first track as fallback
+            audioTracks[0].enabled = true;
+            console.log('[VideoPlayer] No English audio track found, keeping default');
+          }
         }
         // Restore subtitles
         if (currentSubtitleDataRef.current) {
@@ -1395,7 +1654,21 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
         } else {
           console.log('[VideoPlayer] Skipping autoplay (native) - resume prompt will be shown');
         }
-      });
+      };
+
+      const handleError = (_e: Event) => {
+        console.error('[VideoPlayer] Native video error:', video.error);
+        setError(`Video playback error: ${video.error?.message || 'Unknown error'}`);
+        setIsLoading(false);
+      };
+
+      video.addEventListener('loadedmetadata', handleLoadedMetadata);
+      video.addEventListener('error', handleError);
+
+      return () => {
+        video.removeEventListener('loadedmetadata', handleLoadedMetadata);
+        video.removeEventListener('error', handleError);
+      };
     }
   }, [streamUrl]);
 
@@ -1437,6 +1710,8 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
 
     const handlePlay = () => {
       setIsPlaying(true);
+      // Clear any error overlay — video is playing successfully
+      setError(null);
       // Clear cast error when video resumes playing locally
       if (castError) {
         setCastError(null);
@@ -3073,6 +3348,31 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
 
       {error && (
         <div className={styles.error}>
+          <button
+            onClick={() => setError(null)}
+            style={{
+              position: 'absolute',
+              top: '12px',
+              right: '12px',
+              background: 'rgba(255,255,255,0.15)',
+              border: 'none',
+              borderRadius: '50%',
+              width: '32px',
+              height: '32px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+              color: 'white',
+              fontSize: '18px',
+              zIndex: 10,
+            }}
+            title="Dismiss"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path d="M18 6L6 18M6 6l12 12" />
+            </svg>
+          </button>
           <div className={styles.errorContent}>
             <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
@@ -3082,6 +3382,20 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
             <div className={styles.errorActions}>
               <button onClick={handleRetry} className={styles.retryButton}>
                 Retry
+              </button>
+              <button
+                onClick={() => setError(null)}
+                style={{
+                  padding: '10px 24px',
+                  background: 'rgba(255,255,255,0.1)',
+                  border: '1px solid rgba(255,255,255,0.2)',
+                  borderRadius: '8px',
+                  color: 'white',
+                  cursor: 'pointer',
+                  fontSize: '0.95rem',
+                }}
+              >
+                Dismiss
               </button>
             </div>
             <div className={styles.serverHint}>
@@ -3188,7 +3502,7 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
             bottom: '100px',
             left: '50%',
             transform: 'translateX(-50%)',
-            backgroundColor: castError.includes('LG') || castError.includes('Samsung') || castError.includes('Cast tab') || castError.includes('laggy')
+            backgroundColor: castError.includes('LG') || castError.includes('Samsung') || castError.includes('Cast tab') || castError.includes('laggy') || castError.includes('Control Center') || castError.includes('Win + K')
               ? 'rgba(59, 130, 246, 0.95)' // Blue for help/info
               : 'rgba(220, 38, 38, 0.95)', // Red for errors
             color: 'white',
@@ -3212,8 +3526,10 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
               <path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z" />
             </svg>
             <span style={{ fontSize: '14px', fontWeight: 500, flex: 1 }}>
-              {castError.includes('LG') || castError.includes('Samsung') || castError.includes('Cast tab') 
-                ? 'How to Cast to Smart TV' 
+              {castError.includes('Control Center') || castError.includes('Win + K')
+                ? 'How to Cast from Desktop App'
+                : castError.includes('LG') || castError.includes('Samsung') || castError.includes('Cast tab')
+                ? 'How to Cast to Smart TV'
                 : 'Cast Info'}
             </span>
             <button 
@@ -3232,17 +3548,35 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
             </button>
           </div>
           <div style={{ fontSize: '13px', opacity: 0.95, lineHeight: 1.5 }}>
-            {castError.includes('LG') || castError.includes('Samsung') || castError.includes('Cast tab') ? (
+            {castError.includes('Control Center') ? (
+              <>
+                <p style={{ margin: '0 0 8px 0' }}>Use AirPlay to mirror your screen to your TV:</p>
+                <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '12px' }}>
+                  <li>Click the Screen Mirroring icon in your menu bar</li>
+                  <li>Or open Control Center and click Screen Mirroring</li>
+                  <li>Select your Apple TV or AirPlay-compatible TV</li>
+                </ol>
+              </>
+            ) : castError.includes('Win + K') ? (
+              <>
+                <p style={{ margin: '0 0 8px 0' }}>Use wireless display to mirror your screen:</p>
+                <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '12px' }}>
+                  <li>Press <kbd style={{ background: 'rgba(255,255,255,0.2)', padding: '1px 5px', borderRadius: '3px', fontSize: '11px' }}>Win</kbd> + <kbd style={{ background: 'rgba(255,255,255,0.2)', padding: '1px 5px', borderRadius: '3px', fontSize: '11px' }}>K</kbd> on your keyboard</li>
+                  <li>Select your TV from the list</li>
+                  <li>Choose &quot;Duplicate&quot; to mirror your screen</li>
+                </ol>
+              </>
+            ) : castError.includes('LG') || castError.includes('Samsung') || castError.includes('Cast tab') ? (
               <>
                 <p style={{ margin: '0 0 8px 0' }}>LG & Samsung TVs use screen mirroring:</p>
                 <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '12px' }}>
                   <li>Click Chrome menu (⋮) → Cast</li>
-                  <li>Click "Sources" dropdown</li>
-                  <li>Select "Cast tab"</li>
+                  <li>Click &quot;Sources&quot; dropdown</li>
+                  <li>Select &quot;Cast tab&quot;</li>
                   <li>Choose your TV</li>
                 </ol>
                 <p style={{ margin: '8px 0 0 0', fontSize: '11px', opacity: 0.8 }}>
-                  💡 Tip: Tab casting mirrors your screen. For smoother playback, use a Chromecast device.
+                  Tip: Tab casting mirrors your screen. For smoother playback, use a Chromecast device.
                 </p>
               </>
             ) : (
@@ -3306,94 +3640,142 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
               </button>
             </div>
 
-            {/* Windows Section */}
-            <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(59, 130, 246, 0.1)', borderRadius: '12px', border: '1px solid rgba(59, 130, 246, 0.3)' }}>
-              <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#60a5fa', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                🖥️ Windows PC (Best Method)
-              </h3>
-              <p style={{ margin: '0 0 8px 0', fontSize: '14px', color: 'rgba(255,255,255,0.9)' }}>
-                Use <strong>Windows + K</strong> for the best wireless display experience:
-              </p>
-              <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
-                <li>Press <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>Win</kbd> + <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>K</kbd> on your keyboard</li>
-                <li>Select your TV from the list of wireless displays</li>
-                <li>Choose "Duplicate" or "Second screen only"</li>
-                <li>Play the video in fullscreen for best quality</li>
-              </ol>
-              <p style={{ margin: '10px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
-                💡 This uses Miracast/Wi-Fi Direct for smoother playback than Chrome tab casting.
-              </p>
-            </div>
+            {typeof window !== 'undefined' && !!(window as any).electronAPI ? (
+              <>
+                {/* Electron / Desktop App - macOS AirPlay */}
+                <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(59, 130, 246, 0.1)', borderRadius: '12px', border: '1px solid rgba(59, 130, 246, 0.3)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#60a5fa', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    🖥️ macOS (AirPlay)
+                  </h3>
+                  <p style={{ margin: '0 0 8px 0', fontSize: '14px', color: 'rgba(255,255,255,0.9)' }}>
+                    Use <strong>AirPlay</strong> to mirror your screen to an Apple TV or compatible smart TV:
+                  </p>
+                  <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li>Click the <strong>Screen Mirroring</strong> icon in your menu bar</li>
+                    <li>Or open <strong>Control Center</strong> and click Screen Mirroring</li>
+                    <li>Select your Apple TV or AirPlay-compatible TV</li>
+                    <li>Play the video in fullscreen for best quality</li>
+                  </ol>
+                </div>
 
-            {/* iOS/iPhone Section */}
-            <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
-              <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: 'white', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                📱 iPhone / iPad (AirPlay)
-              </h3>
-              <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
-                <li>Tap the AirPlay button in the player (or use Control Center)</li>
-                <li>Select your Apple TV or AirPlay-compatible TV</li>
-                <li>Video will play directly on your TV</li>
-              </ol>
-              <p style={{ margin: '10px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
-                ✅ AirPlay sends the stream directly to your TV for smooth playback.
-              </p>
-            </div>
+                {/* Electron / Desktop App - Windows */}
+                <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: 'white', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    🖥️ Windows (Wireless Display)
+                  </h3>
+                  <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li>Press <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>Win</kbd> + <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>K</kbd> on your keyboard</li>
+                    <li>Select your TV from the list of wireless displays</li>
+                    <li>Choose &quot;Duplicate&quot; or &quot;Second screen only&quot;</li>
+                    <li>Play the video in fullscreen for best quality</li>
+                  </ol>
+                </div>
 
-            {/* Android Section */}
-            <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
-              <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: 'white', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                🤖 Android
-              </h3>
-              <p style={{ margin: '0 0 10px 0', fontSize: '13px', color: 'rgba(255,255,255,0.9)' }}>
-                <strong>Option 1:</strong> Tap the Cast button (works with Chromecast devices)
-              </p>
-              <p style={{ margin: '0 0 8px 0', fontSize: '13px', color: 'rgba(255,255,255,0.9)' }}>
-                <strong>Option 2 (Recommended):</strong> Use Screen Mirroring:
-              </p>
-              <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
-                <li>Swipe down for Quick Settings on your phone</li>
-                <li>Tap "Smart View" / "Screen Cast" / "Wireless Display"</li>
-                <li>Select your TV from the list</li>
-              </ol>
-              <p style={{ margin: '10px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
-                💡 Screen mirroring works with all TVs and all stream types.
-              </p>
-            </div>
+                {/* Troubleshooting */}
+                <div style={{ padding: '16px', backgroundColor: 'rgba(229, 9, 20, 0.1)', borderRadius: '12px', border: '1px solid rgba(229, 9, 20, 0.3)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#f87171', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    🔧 Troubleshooting
+                  </h3>
+                  <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li>Make sure your TV and computer are on the same WiFi network</li>
+                    <li>On macOS, AirPlay works with Apple TV and AirPlay 2-compatible smart TVs</li>
+                    <li>On Windows, Miracast works with most modern smart TVs</li>
+                    <li>For laggy playback, try lowering the video quality</li>
+                  </ul>
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Windows Section */}
+                <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(59, 130, 246, 0.1)', borderRadius: '12px', border: '1px solid rgba(59, 130, 246, 0.3)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#60a5fa', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    🖥️ Windows PC (Best Method)
+                  </h3>
+                  <p style={{ margin: '0 0 8px 0', fontSize: '14px', color: 'rgba(255,255,255,0.9)' }}>
+                    Use <strong>Windows + K</strong> for the best wireless display experience:
+                  </p>
+                  <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li>Press <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>Win</kbd> + <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>K</kbd> on your keyboard</li>
+                    <li>Select your TV from the list of wireless displays</li>
+                    <li>Choose &quot;Duplicate&quot; or &quot;Second screen only&quot;</li>
+                    <li>Play the video in fullscreen for best quality</li>
+                  </ol>
+                  <p style={{ margin: '10px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
+                    This uses Miracast/Wi-Fi Direct for smoother playback than Chrome tab casting.
+                  </p>
+                </div>
 
-            {/* Smart TV Section - IMPORTANT WARNING */}
-            <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(255, 193, 7, 0.15)', borderRadius: '12px', border: '1px solid rgba(255, 193, 7, 0.4)' }}>
-              <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#ffc107', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                ⚠️ LG / Samsung Smart TVs - IMPORTANT
-              </h3>
-              <p style={{ margin: '0 0 10px 0', fontSize: '14px', color: 'rgba(255,255,255,0.95)', fontWeight: 500 }}>
-                These TVs do NOT have native Chromecast support!
-              </p>
-              <p style={{ margin: '0 0 10px 0', fontSize: '13px', color: 'rgba(255,255,255,0.85)' }}>
-                The cast button will connect but video won't play. You must use screen mirroring instead:
-              </p>
-              <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
-                <li><strong>Best:</strong> Press <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>Win</kbd> + <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>K</kbd> (Windows wireless display)</li>
-                <li><strong>Chrome:</strong> Menu (⋮) → Cast → Sources → <strong>Cast tab</strong></li>
-                <li><strong>Android:</strong> Quick Settings → Smart View / Screen Cast</li>
-              </ul>
-              <p style={{ margin: '12px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
-                💡 For smooth native casting, consider buying a Chromecast device (~$30). It plugs into your TV's HDMI port and enables true Chromecast support.
-              </p>
-            </div>
+                {/* iOS/iPhone Section */}
+                <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: 'white', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    📱 iPhone / iPad (AirPlay)
+                  </h3>
+                  <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li>Tap the AirPlay button in the player (or use Control Center)</li>
+                    <li>Select your Apple TV or AirPlay-compatible TV</li>
+                    <li>Video will play directly on your TV</li>
+                  </ol>
+                  <p style={{ margin: '10px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
+                    AirPlay sends the stream directly to your TV for smooth playback.
+                  </p>
+                </div>
 
-            {/* Troubleshooting */}
-            <div style={{ padding: '16px', backgroundColor: 'rgba(229, 9, 20, 0.1)', borderRadius: '12px', border: '1px solid rgba(229, 9, 20, 0.3)' }}>
-              <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#f87171', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                🔧 Troubleshooting
-              </h3>
-              <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
-                <li>Make sure your TV and device are on the same WiFi network</li>
-                <li>Try restarting your TV or Chromecast</li>
-                <li>For laggy playback, try lowering the video quality</li>
-                <li>Right-click casting is always laggy - use the cast button instead</li>
-              </ul>
-            </div>
+                {/* Android Section */}
+                <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: 'white', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    🤖 Android
+                  </h3>
+                  <p style={{ margin: '0 0 10px 0', fontSize: '13px', color: 'rgba(255,255,255,0.9)' }}>
+                    <strong>Option 1:</strong> Tap the Cast button (works with Chromecast devices)
+                  </p>
+                  <p style={{ margin: '0 0 8px 0', fontSize: '13px', color: 'rgba(255,255,255,0.9)' }}>
+                    <strong>Option 2 (Recommended):</strong> Use Screen Mirroring:
+                  </p>
+                  <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li>Swipe down for Quick Settings on your phone</li>
+                    <li>Tap &quot;Smart View&quot; / &quot;Screen Cast&quot; / &quot;Wireless Display&quot;</li>
+                    <li>Select your TV from the list</li>
+                  </ol>
+                  <p style={{ margin: '10px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
+                    Screen mirroring works with all TVs and all stream types.
+                  </p>
+                </div>
+
+                {/* Smart TV Section - IMPORTANT WARNING */}
+                <div style={{ marginBottom: '20px', padding: '16px', backgroundColor: 'rgba(255, 193, 7, 0.15)', borderRadius: '12px', border: '1px solid rgba(255, 193, 7, 0.4)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#ffc107', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    ⚠️ LG / Samsung Smart TVs - IMPORTANT
+                  </h3>
+                  <p style={{ margin: '0 0 10px 0', fontSize: '14px', color: 'rgba(255,255,255,0.95)', fontWeight: 500 }}>
+                    These TVs do NOT have native Chromecast support!
+                  </p>
+                  <p style={{ margin: '0 0 10px 0', fontSize: '13px', color: 'rgba(255,255,255,0.85)' }}>
+                    The cast button will connect but video won&apos;t play. You must use screen mirroring instead:
+                  </p>
+                  <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li><strong>Best:</strong> Press <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>Win</kbd> + <kbd style={{ background: '#333', padding: '2px 6px', borderRadius: '4px', fontSize: '12px' }}>K</kbd> (Windows wireless display)</li>
+                    <li><strong>Chrome:</strong> Menu (⋮) → Cast → Sources → <strong>Cast tab</strong></li>
+                    <li><strong>Android:</strong> Quick Settings → Smart View / Screen Cast</li>
+                  </ul>
+                  <p style={{ margin: '12px 0 0 0', fontSize: '12px', color: 'rgba(255,255,255,0.6)' }}>
+                    For smooth native casting, consider buying a Chromecast device (~$30). It plugs into your TV&apos;s HDMI port and enables true Chromecast support.
+                  </p>
+                </div>
+
+                {/* Troubleshooting */}
+                <div style={{ padding: '16px', backgroundColor: 'rgba(229, 9, 20, 0.1)', borderRadius: '12px', border: '1px solid rgba(229, 9, 20, 0.3)' }}>
+                  <h3 style={{ margin: '0 0 12px 0', fontSize: '1rem', color: '#f87171', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    🔧 Troubleshooting
+                  </h3>
+                  <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
+                    <li>Make sure your TV and device are on the same WiFi network</li>
+                    <li>Try restarting your TV or Chromecast</li>
+                    <li>For laggy playback, try lowering the video quality</li>
+                    <li>Right-click casting is always laggy - use the cast button instead</li>
+                  </ul>
+                </div>
+              </>
+            )}
 
             <button 
               onClick={() => setShowCastTips(false)}
@@ -4150,7 +4532,7 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                 ? 'Stop casting' 
                 : cast.isAirPlayAvailable 
                   ? 'AirPlay to Apple TV' 
-                  : 'Cast (Chromecast supported, LG/Samsung use Cast Tab)'}
+                  : 'Cast to TV'}
             >
               {cast.isAirPlayAvailable ? (
                 // AirPlay icon
@@ -4221,6 +4603,51 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
             {/* Copy URL button - for external players */}
             {streamUrl && (
               <CopyUrlButton url={streamUrl} />
+            )}
+
+            {/* Fix Audio button - transcodes DTS/TrueHD/Atmos to AAC via local FFmpeg */}
+            {streamUrl && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const currentSource = availableSources[currentSourceIndex];
+                  // Get the raw stream URL (not already proxied)
+                  let rawUrl = currentSource?.directUrl || streamUrl;
+                  // Make absolute if relative
+                  if (rawUrl.startsWith('/')) {
+                    rawUrl = `${window.location.origin}${rawUrl}`;
+                  }
+                  // Don't double-transcode
+                  if (rawUrl.includes('/transcode')) {
+                    console.log('[VideoPlayer] Already transcoding');
+                    return;
+                  }
+                  const currentPos = videoRef.current ? Math.floor(videoRef.current.currentTime) : 0;
+                  const transcodeUrl = `http://localhost:8787/transcode?url=${encodeURIComponent(rawUrl)}&start=${currentPos}`;
+                  console.log('[VideoPlayer] Fix Audio - transcoding from', currentPos, 's:', rawUrl.substring(0, 80));
+                  setStreamUrl(transcodeUrl);
+                }}
+                className={styles.btn}
+                data-player-control="fix-audio"
+                title="Fix audio - transcodes DTS/TrueHD/Atmos to AAC (keeps current position)"
+                style={{
+                  background: streamUrl.includes('/transcode')
+                    ? 'linear-gradient(135deg, #00c853, #00e676)'
+                    : 'linear-gradient(135deg, #2196f3, #42a5f5)',
+                  borderRadius: '6px',
+                  padding: '6px 12px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  fontWeight: 600,
+                  fontSize: '0.8rem',
+                }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>
+                </svg>
+                {streamUrl.includes('/transcode') ? 'Audio Fixed' : 'Fix Audio'}
+              </button>
             )}
 
             <button onClick={(e) => { e.stopPropagation(); toggleFullscreen(); }} className={styles.btn} data-player-control="fullscreen" title="Fullscreen">
@@ -4298,6 +4725,11 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                       if (mediaType === 'tv' && season && episode) {
                         params.append('season', season.toString());
                         params.append('episode', episode.toString());
+                      }
+                      // Pass Real-Debrid key for premium sources
+                      const rdKeyAnime = getRealDebridKey();
+                      if (rdKeyAnime) {
+                        params.append('rdKey', rdKeyAnime);
                       }
                       const response = await fetch(`/api/stream/extract?${params}`);
                       const data = await response.json();
@@ -4414,6 +4846,25 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                 {/* Only show tabs for non-anime content (anime only uses AnimeKai) */}
                 {!isAnimeContent && (
                   <div className={styles.tabsContainer} data-server-tabs="true">
+                    {/* Premium 4K tab - always visible */}
+                    <button
+                      className={`${styles.tab} ${menuProvider === 'realdebrid' ? styles.active : ''}`}
+                      data-server-tab="realdebrid"
+                      onClick={() => {
+                        setMenuProvider('realdebrid');
+                        // Fetch premium sources with progress if not cached
+                        if (!sourcesCache['realdebrid']?.length && getRealDebridKey() && !premiumProgress?.isLoading) {
+                          fetchPremiumSourcesWithProgress();
+                        }
+                      }}
+                      style={{
+                        background: menuProvider === 'realdebrid' ? 'linear-gradient(135deg, #FFD700 0%, #FFA500 100%)' : 'rgba(255, 215, 0, 0.2)',
+                        color: menuProvider === 'realdebrid' ? '#000' : '#FFD700',
+                        fontWeight: 'bold'
+                      }}
+                    >
+                      ⭐ Premium 4K
+                    </button>
                     {providerAvailability.vidsrc && (
                       <button
                         className={`${styles.tab} ${menuProvider === 'vidsrc' ? styles.active : ''}`}
@@ -4504,7 +4955,106 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                 )}
 
                 <div className={styles.sourcesList} data-server-sources="true">
-                  {loadingProviders[menuProvider] ? (
+                  {/* Special handling for Premium 4K tab */}
+                  {menuProvider === 'realdebrid' && !getRealDebridKey() ? (
+                    <div style={{
+                      padding: '1.5rem',
+                      textAlign: 'center',
+                      color: 'rgba(255,255,255,0.7)',
+                      fontSize: '0.9rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '0.75rem'
+                    }}>
+                      <span style={{ fontSize: '2rem' }}>🔒</span>
+                      <span style={{ fontWeight: 'bold', color: '#FFD700' }}>Premium 4K Streaming</span>
+                      <span>Contact Khabe to unlock 4K streaming</span>
+                      <a
+                        href="/settings"
+                        style={{
+                          color: '#FFD700',
+                          textDecoration: 'underline',
+                          marginTop: '0.5rem'
+                        }}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setShowServerMenu(false);
+                          window.location.href = '/settings';
+                        }}
+                      >
+                        Or enter your API key in Settings
+                      </a>
+                    </div>
+                  ) : menuProvider === 'realdebrid' && premiumProgress?.isLoading ? (
+                    // Premium 4K progress UI with Cancel button
+                    <div style={{
+                      padding: '1.5rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '1rem'
+                    }}>
+                      <div style={{
+                        fontSize: '0.9rem',
+                        color: premiumProgress.isCached ? '#4ade80' : '#FFD700',
+                        fontWeight: 'bold',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.5rem'
+                      }}>
+                        {premiumProgress.isCached ? '⚡' : '📥'}
+                        {premiumProgress.quality || '4K'} {premiumProgress.isCached ? 'Instant!' : 'Downloading...'}
+                      </div>
+
+                      {/* Progress bar */}
+                      <div style={{
+                        width: '100%',
+                        height: '8px',
+                        backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                        borderRadius: '4px',
+                        overflow: 'hidden'
+                      }}>
+                        <div style={{
+                          width: `${premiumProgress.progress || 0}%`,
+                          height: '100%',
+                          backgroundColor: premiumProgress.isCached ? '#4ade80' : '#FFD700',
+                          borderRadius: '4px',
+                          transition: 'width 0.3s ease'
+                        }} />
+                      </div>
+
+                      <div style={{
+                        fontSize: '0.85rem',
+                        color: 'rgba(255, 255, 255, 0.7)',
+                        textAlign: 'center'
+                      }}>
+                        {premiumProgress.torrentName || premiumProgress.status}
+                      </div>
+
+                      {/* Cancel button */}
+                      {!premiumProgress.isCached && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cancelPremiumFetch();
+                          }}
+                          style={{
+                            padding: '0.5rem 1.5rem',
+                            fontSize: '0.85rem',
+                            backgroundColor: 'rgba(255, 100, 100, 0.2)',
+                            color: '#ff6b6b',
+                            border: '1px solid rgba(255, 100, 100, 0.3)',
+                            borderRadius: '6px',
+                            cursor: 'pointer',
+                            marginTop: '0.5rem'
+                          }}
+                        >
+                          Cancel & Try Another
+                        </button>
+                      )}
+                    </div>
+                  ) : loadingProviders[menuProvider] ? (
                     <div style={{ padding: '1rem', textAlign: 'center', color: 'rgba(255,255,255,0.5)', fontSize: '0.9rem' }}>
                       Loading sources...
                     </div>
@@ -4522,7 +5072,18 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                         }
                         return true;
                       })
-                      .map((source, index) => (
+                      .map((source, index) => {
+                        // Debug log for Premium sources
+                        if (menuProvider === 'realdebrid') {
+                          console.log(`[VideoPlayer] RD Source ${index}:`, {
+                            title: source.title,
+                            isPremium: source.isPremium,
+                            directUrl: !!source.directUrl,
+                            url: !!source.url,
+                            status: source.status,
+                          });
+                        }
+                        return (
                       <button
                         key={index}
                         className={`${styles.settingsOption} ${provider === menuProvider && currentSourceIndex === index ? styles.active : ''}`}
@@ -4554,10 +5115,15 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                                 params.append('season', season.toString());
                                 params.append('episode', episode.toString());
                               }
-                              
+                              // Pass Real-Debrid key for premium sources
+                              const rdKeyServer = getRealDebridKey();
+                              if (rdKeyServer) {
+                                params.append('rdKey', rdKeyServer);
+                              }
+
                               const response = await fetch(`/api/stream/extract?${params}`);
                               const data = await response.json();
-                              
+
                               if (data.success && data.sources && data.sources.length > 0) {
                                 const fetchedSource = data.sources[0];
                                 // Update the source in cache with the fetched URL
@@ -4565,7 +5131,7 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                                 updatedSources[index] = { ...source, ...fetchedSource, status: 'working' };
                                 setSourcesCache(prev => ({ ...prev, [menuProvider]: updatedSources }));
                                 setAvailableSources(updatedSources);
-                                
+
                                 // Save preferred AnimeKai server
                                 if (menuProvider === 'animekai') {
                                   setPreferredAnimeKaiServer(sourceName);
@@ -4623,6 +5189,20 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                       >
                         <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           {source.title || source.quality}
+                          {source.isPremium && (
+                            <span style={{
+                              fontSize: '0.65rem',
+                              padding: '2px 5px',
+                              borderRadius: '4px',
+                              background: 'linear-gradient(135deg, #f59e0b, #d97706)',
+                              color: 'white',
+                              fontWeight: 600,
+                              textTransform: 'uppercase',
+                              letterSpacing: '0.03em'
+                            }}>
+                              4K
+                            </span>
+                          )}
                           {source.language && source.language !== 'en' && (
                             <span style={{
                               fontSize: '0.75rem',
@@ -4643,22 +5223,59 @@ export default function VideoPlayer({ tmdbId, mediaType, season, episode, title,
                               width: '8px',
                               height: '8px',
                               borderRadius: '50%',
-                              backgroundColor: source.status === 'working' ? '#4ade80' : 
+                              backgroundColor: source.status === 'working' ? '#4ade80' :
                                              source.status === 'unknown' ? '#fbbf24' : '#f87171',
                               marginLeft: '8px',
-                              boxShadow: `0 0 4px ${source.status === 'working' ? 'rgba(74, 222, 128, 0.5)' : 
+                              boxShadow: `0 0 4px ${source.status === 'working' ? 'rgba(74, 222, 128, 0.5)' :
                                                     source.status === 'unknown' ? 'rgba(251, 191, 36, 0.5)' : 'rgba(248, 113, 113, 0.5)'}`
                             }}
-                            title={source.status === 'working' ? 'Available' : 
+                            title={source.status === 'working' ? 'Available' :
                                    source.status === 'unknown' ? 'Click to try' : 'Unavailable'}
                           />
                         )}
                       </button>
-                    ))
+                    )})
+                  ) : menuProvider === 'realdebrid' && getRealDebridKey() && !sourcesCache[menuProvider] ? (
+                    // Premium tab with key but no sources fetched yet - show load button
+                    <div style={{
+                      padding: '1.5rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '1rem'
+                    }}>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          fetchPremiumSourcesWithProgress();
+                        }}
+                        style={{
+                          padding: '0.75rem 2rem',
+                          fontSize: '0.95rem',
+                          fontWeight: 'bold',
+                          backgroundColor: 'linear-gradient(135deg, #FFD700 0%, #FFA500 100%)',
+                          background: 'linear-gradient(135deg, #FFD700 0%, #FFA500 100%)',
+                          color: '#000',
+                          border: 'none',
+                          borderRadius: '8px',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '0.5rem'
+                        }}
+                      >
+                        🎬 Load Premium 4K Sources
+                      </button>
+                      <span style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.5)' }}>
+                        Click to search for 4K streams
+                      </span>
+                    </div>
                   ) : (
                     <div style={{ padding: '1rem', textAlign: 'center', color: 'rgba(255,255,255,0.5)', fontSize: '0.9rem' }}>
-                      {loadingProviders[menuProvider] ? 'Loading sources...' : 
+                      {loadingProviders[menuProvider] ? 'Loading sources...' :
+                       menuProvider === 'realdebrid' && sourcesCache[menuProvider]?.length === 0 ? 'No 4K sources available for this title' :
                        sourcesCache[menuProvider]?.length === 0 ? `No sources from ${menuProvider === 'animekai' ? 'AnimeKai' : menuProvider === 'vidsrc' ? 'VidSrc' : menuProvider === '1movies' ? '1movies' : menuProvider === 'flixer' ? 'Flixer' : 'Videasy'}` :
+                       menuProvider === 'realdebrid' ? 'Loading 4K sources...' :
                        'Click to load sources'}
                     </div>
                   )}
