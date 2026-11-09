@@ -24,10 +24,14 @@ import { extractVidSrcStreams, VIDSRC_ENABLED } from '@/app/lib/services/vidsrc-
 import { extractVideasyStreams, fetchVideasySourceByName } from '@/app/lib/services/videasy-extractor';
 import { extractAnimeKaiStreams, fetchAnimeKaiSourceByName, isAnimeContent, ANIMEKAI_ENABLED } from '@/app/lib/services/animekai-extractor';
 import { extractMultiEmbedStreams, fetchMultiEmbedSourceByName, MULTI_EMBED_ENABLED } from '@/app/lib/services/multi-embed-extractor';
-import { extractSmashyStreamStreams, fetchSmashyStreamSourceByName, SMASHYSTREAM_ENABLED } from '@/app/lib/services/smashystream-extractor';
+import { extractSmashyStreamStreams, fetchSmashyStreamSourceByName, SMASHYSTREAM_ENABLED, SMASHYSTREAM_AUTO_ENABLED } from '@/app/lib/services/smashystream-extractor';
 import { extractMultiMoviesStreams, fetchMultiMoviesSourceByName, MULTIMOVIES_ENABLED } from '@/app/lib/services/multimovies-extractor';
 import { extractFlixerStreams, fetchFlixerSourceByName, FLIXER_ENABLED } from '@/app/lib/services/flixer-extractor';
 import { extractRealDebridStreams } from '@/app/lib/services/realdebrid-extractor';
+import { extractMegaCartoonsStreams } from '@/app/lib/services/megacartoons-extractor';
+import { extractVidRockStreams } from '@/app/lib/services/vidrock-browser-extractor';
+import { extractCinejoyStreams } from '@/app/lib/services/cinejoy-browser-extractor';
+import { extractStreamingUnityStreams } from '@/app/lib/services/streamingunity-extractor';
 import { performanceMonitor } from '@/app/lib/utils/performance-monitor';
 import { getStreamProxyUrl, getAnimeKaiProxyUrl, isMegaUpCdnUrl, is1moviesCdnUrl, isAnimeKaiSource } from '@/app/lib/proxy-config';
 
@@ -288,7 +292,7 @@ export async function GET(request: NextRequest) {
     }
     
     // Validate provider (whitelist)
-    const validProviders = ['auto', 'animekai', 'vidsrc', 'flixer', '1movies', 'videasy', 'smashystream', 'multimovies', 'multiembed', 'realdebrid'];
+    const validProviders = ['auto', 'animekai', 'vidsrc', 'flixer', '1movies', 'videasy', 'smashystream', 'multimovies', 'multiembed', 'realdebrid', 'megacartoons', 'vidrock', 'cinejoy', 'streamingunity'];
     if (!validProviders.includes(provider)) {
       return NextResponse.json(
         { error: `Invalid provider. Must be one of: ${validProviders.join(', ')}` },
@@ -365,7 +369,7 @@ export async function GET(request: NextRequest) {
         source = await fetchFlixerSourceByName(sourceName, tmdbId, type, season, episode);
         usedProvider = 'flixer';
       } else if (provider === 'smashystream' || sourceName.includes('SmashyStream')) {
-        source = await fetchSmashyStreamSourceByName(sourceName, tmdbId, type, season, episode);
+        source = await fetchSmashyStreamSourceByName(sourceName, tmdbId, type, season, originalEpisode);
         usedProvider = 'smashystream';
       } else if (provider === 'multimovies' || sourceName.includes('MultiMovies')) {
         source = await fetchMultiMoviesSourceByName(sourceName, tmdbId, type, season, episode);
@@ -569,6 +573,20 @@ export async function GET(request: NextRequest) {
         console.log('[EXTRACT] Falling back to free providers...');
       }
 
+      if (provider === 'megacartoons') {
+        // This catalog uses TMDB episodes, never the AnimeKai/MAL conversion.
+        const result = await extractMegaCartoonsStreams(tmdbId, type, season, originalEpisode);
+        if (!result.success || !result.sources.length) throw new Error(result.error || 'MegaCartoons returned no matching episode');
+        return { sources: result.sources, provider: 'megacartoons' };
+      }
+
+      if (provider === 'vidrock' || provider === 'cinejoy' || provider === 'streamingunity') {
+        const extract = provider === 'vidrock' ? extractVidRockStreams : provider === 'cinejoy' ? extractCinejoyStreams : extractStreamingUnityStreams;
+        const result = await extract(tmdbId, type, season, originalEpisode);
+        if (!result.success || !result.sources.length) throw new Error(result.error || `${provider} returned no verified media`);
+        return { sources: result.sources, provider };
+      }
+
       // If explicitly requesting animekai, use it directly (no fallback to preserve tab separation)
       if (provider === 'animekai') {
         console.log('[EXTRACT] Using AnimeKai (explicit request)...');
@@ -713,7 +731,7 @@ export async function GET(request: NextRequest) {
         }
         
         console.log('[EXTRACT] Using SmashyStream (explicit request)...');
-        const smashyResult = await extractSmashyStreamStreams(tmdbId, type, season, episode);
+        const smashyResult = await extractSmashyStreamStreams(tmdbId, type, season, originalEpisode);
         
         if (smashyResult.sources.length > 0) {
           console.log(`[EXTRACT] ✓ SmashyStream: ${smashyResult.sources.length} sources`);
@@ -836,10 +854,10 @@ export async function GET(request: NextRequest) {
       }
       
       // Try SmashyStream
-      if (SMASHYSTREAM_ENABLED) {
+      if (SMASHYSTREAM_AUTO_ENABLED) {
         console.log('[EXTRACT] Trying fallback source: SmashyStream...');
         try {
-          const smashyResult = await extractSmashyStreamStreams(tmdbId, type, season, episode);
+          const smashyResult = await extractSmashyStreamStreams(tmdbId, type, season, originalEpisode);
           const workingSmashy = smashyResult.sources.filter(s => s.status === 'working');
           
           if (workingSmashy.length > 0) {

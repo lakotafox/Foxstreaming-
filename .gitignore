@@ -14,6 +14,7 @@ dlhd-extractor-worker
 .cache
 # testing
 /coverage
+/.qa
 /extract-stream-service/node_modules
 # production
 /build
