@@ -32,6 +32,7 @@ export interface TorrentResult {
   seeders?: number;
   source?: string;
   fileIdx?: number;
+  filename?: string;
   language?: string;
 }
 
@@ -121,6 +122,30 @@ export function hasIncompatibleAudio(text: string): boolean {
  */
 export function hasCompatibleAudio(text: string): boolean {
   return /\b(AAC|AC3|EAC3|E-AC-3|DD[P+]?5\.1|DD[P+]?7\.1)\b/i.test(text);
+}
+
+/**
+ * Pick the video file Torrentio listed for this title.
+ * A collection torrent holds several films, so "the largest file" can be a different film.
+ */
+export function pickListedFile<T extends { id: number; path: string; bytes: number }>(
+  videoFiles: T[],
+  torrent: TorrentResult
+): T | null {
+  if (videoFiles.length <= 1) return videoFiles[0] || null;
+
+  const baseName = (path: string) => (path.split('/').pop() || '').toLowerCase();
+  const listedName = torrent.filename ? baseName(torrent.filename) : '';
+  const byName = listedName ? videoFiles.find((f) => baseName(f.path) === listedName) : undefined;
+  if (byName) return byName;
+
+  // Real-Debrid numbers a torrent's files from 1, Torrentio from 0
+  const byIndex = torrent.fileIdx !== undefined ? videoFiles.find((f) => f.id === torrent.fileIdx! + 1) : undefined;
+  if (byIndex) return byIndex;
+
+  // One main file plus samples or extras: the largest is the title. Several large files: no way to tell.
+  const sorted = [...videoFiles].sort((a, b) => b.bytes - a.bytes);
+  return sorted[1].bytes < sorted[0].bytes * 0.5 ? sorted[0] : null;
 }
 
 /**
@@ -221,6 +246,7 @@ export async function searchTorrentio(
         seeders,
         source,
         fileIdx: stream.fileIdx,
+        filename: stream.behaviorHints?.filename,
         language: parseLanguage(combinedText),
       };
     });

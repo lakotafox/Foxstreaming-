@@ -23,7 +23,7 @@ import {
   deleteTorrent,
   getStreamingTranscode,
 } from './realdebrid-api';
-import { searchTorrentio, TorrentResult, hasIncompatibleAudio, hasCompatibleAudio } from './torrentio-search';
+import { searchTorrentio, TorrentResult, hasIncompatibleAudio, hasCompatibleAudio, pickListedFile } from './torrentio-search';
 
 interface StreamSource {
   quality: string;
@@ -52,8 +52,9 @@ interface ExtractionResult {
 // Maximum number of sources to return
 const MAX_SOURCES = 8;
 
-// Timeout for waiting on non-cached torrents (ms)
-const TORRENT_TIMEOUT = 60000;
+// Timeout for waiting on non-cached torrents (ms). A cached torrent is ready in seconds; one that is not will not
+// finish a film in a minute, and the whole lookup waits for the slowest torrent, so keep this well under callers' timeouts.
+const TORRENT_TIMEOUT = 20000;
 
 /**
  * Extract streams using Real-Debrid
@@ -75,14 +76,24 @@ export async function extractRealDebridStreams(
 ): Promise<ExtractionResult> {
   console.log(`[RealDebrid] Starting extraction for IMDB:${imdbId} TMDB:${tmdbId}`);
 
-  // Validate API key first
-  try {
-    const userInfo = await validateApiKey(apiKey);
-    console.log(`[RealDebrid] API key valid for user: ${userInfo.username}`);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Invalid API key';
-    console.error(`[RealDebrid] API key validation failed: ${message}`);
-    return { success: false, sources: [], error: message };
+  // Validate API key first. A connection error (not a rejected key) is retried twice, so one
+  // network blip does not turn into "no premium sources" for the whole lookup.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const userInfo = await validateApiKey(apiKey);
+      console.log(`[RealDebrid] API key valid for user: ${userInfo.username}`);
+      break;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Invalid API key';
+      const isNetworkError = error instanceof TypeError || /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket|network/i.test(message);
+      if (isNetworkError && attempt < 3) {
+        console.warn(`[RealDebrid] API key check: ${message}, retry ${attempt}/2`);
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        continue;
+      }
+      console.error(`[RealDebrid] API key validation failed: ${message}`);
+      return { success: false, sources: [], error: message };
+    }
   }
 
   // Search Torrentio for torrents
@@ -266,12 +277,14 @@ async function getStreamFromCached(
     }
   }
 
-  // Fallback to largest file if no episode match
+  // No episode match (or a film): take the file Torrentio listed
   if (!bestFile) {
-    bestFile = videoFiles.sort((a, b) => b.filesize - a.filesize)[0];
-    if (season !== undefined && episode !== undefined) {
-      console.log(`[RealDebrid] Episode not found in cached filenames, using largest: ${bestFile.filename}`);
+    const listed = pickListedFile(videoFiles.map((f) => ({ id: f.id, path: f.filename, bytes: f.filesize })), torrent);
+    bestFile = listed ? videoFiles.find((f) => f.id === listed.id) || null : null;
+    if (!bestFile) {
+      throw new Error('Cannot tell which file in the torrent is the requested title');
     }
+    console.log(`[RealDebrid] Selecting listed file: ${bestFile.filename}`);
   }
 
   // Add magnet to get the link
@@ -385,12 +398,13 @@ async function getStreamFromMagnet(
             console.log(`[RealDebrid] Selecting episode file: ${selectedFile.path}`);
             await selectTorrentFiles(torrentId, selectedFile.id.toString(), apiKey);
           } else {
-            // Fallback to largest (for movies or if episode not found)
-            const sortedFiles = info.files
-              .filter((f) => isVideoFile(f.path))
-              .sort((a, b) => b.bytes - a.bytes);
-            console.log(`[RealDebrid] Episode not found in filenames, using largest: ${sortedFiles[0].path}`);
-            await selectTorrentFiles(torrentId, sortedFiles[0].id.toString(), apiKey);
+            // No episode match (or a film): take the file Torrentio listed
+            const listed = pickListedFile(info.files.filter((f) => isVideoFile(f.path)), torrent);
+            if (!listed) {
+              throw new Error('Cannot tell which file in the torrent is the requested title');
+            }
+            console.log(`[RealDebrid] Selecting listed file: ${listed.path}`);
+            await selectTorrentFiles(torrentId, listed.id.toString(), apiKey);
           }
         } else {
           await selectTorrentFiles(torrentId, 'all', apiKey);

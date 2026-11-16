@@ -15,7 +15,7 @@ import {
   deleteTorrent,
   getStreamingTranscode,
 } from './realdebrid-api';
-import { searchTorrentio, TorrentResult } from './torrentio-search';
+import { searchTorrentio, TorrentResult, pickListedFile } from './torrentio-search';
 
 interface StreamSource {
   quality: string;
@@ -303,8 +303,9 @@ async function getStreamFromCached(
     throw new Error('No video file in cache');
   }
 
-  // Find episode file or use largest
-  let bestFile = videoFiles.sort((a, b) => b.filesize - a.filesize)[0];
+  // Find episode file, else the file Torrentio listed
+  const listed = pickListedFile(videoFiles.map((f) => ({ id: f.id, path: f.filename, bytes: f.filesize })), torrent);
+  let bestFile = listed ? videoFiles.find((f) => f.id === listed.id) : undefined;
 
   if (season !== undefined && episode !== undefined) {
     const filesForMatching = videoFiles.map((f) => ({
@@ -317,6 +318,10 @@ async function getStreamFromCached(
     if (episodeFile) {
       bestFile = videoFiles.find((f) => f.id === episodeFile.id) || bestFile;
     }
+  }
+
+  if (!bestFile) {
+    throw new Error('Cannot tell which file in the torrent is the requested title');
   }
 
   // Add magnet and get stream
@@ -391,8 +396,11 @@ async function getStreamFromMagnetWithProgress(
           if (selectedFile) {
             await selectTorrentFiles(torrentId, selectedFile.id.toString(), apiKey);
           } else {
-            const sortedFiles = videoFiles.sort((a, b) => b.bytes - a.bytes);
-            await selectTorrentFiles(torrentId, sortedFiles[0].id.toString(), apiKey);
+            const listed = pickListedFile(videoFiles, torrent);
+            if (!listed) {
+              throw new Error('Cannot tell which file in the torrent is the requested title');
+            }
+            await selectTorrentFiles(torrentId, listed.id.toString(), apiKey);
           }
         } else {
           await selectTorrentFiles(torrentId, 'all', apiKey);
