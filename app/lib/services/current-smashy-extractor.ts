@@ -9,6 +9,7 @@ import { lookup } from 'node:dns/promises';
 import { Agent, fetch as pinnedFetch } from 'undici';
 import type { BrowserServer, Request } from 'playwright';
 import { isMediaSample, isPublicMediaAddress, playlistTarget } from './videasy-browser-extractor';
+import { createLine, currentLane } from './lookup-lanes';
 
 export interface CurrentSmashySource {
   quality: string;
@@ -30,7 +31,7 @@ const PLAYER = 'https://anyembed.xyz';
 const DEADLINE_MS = 25_000;
 const MAX_PLAYLIST_BYTES = 1024 * 1024;
 const browserHosts = new Set(['anyembed.xyz', 'api.anyembed.xyz', 'api.themoviedb.org']);
-let queue: Promise<void> = Promise.resolve();
+const line = createLine();
 const inFlight = new Map<string, Promise<CurrentSmashyResult>>();
 
 function remaining(deadline: number, limit = 6500): number {
@@ -263,14 +264,13 @@ export function extractCurrentSmashyStreams(tmdbId: string, type: 'movie' | 'tv'
       (type === 'tv' && (!Number.isInteger(season) || season! < 0 || !Number.isInteger(episode) || episode! < 1))) {
     return Promise.resolve({ success: false, sources: [], error: 'Invalid Smashy programme identifier' });
   }
-  const key = [tmdbId, type, season, episode].join(':');
+  const key = [currentLane(), tmdbId, type, season, episode].join(':');
   const existing = inFlight.get(key);
   if (existing) return existing;
   const deadline = Date.now() + DEADLINE_MS;
-  const task = queue.then(() => Date.now() >= deadline
+  const task = line.add<CurrentSmashyResult>(() => Date.now() >= deadline
     ? { success: false, sources: [], error: 'Smashy resolver is busy; please retry' }
     : resolveInBrowser(tmdbId, type, season, episode, deadline));
-  queue = task.then(() => undefined, () => undefined);
   inFlight.set(key, task);
   void task.finally(() => inFlight.delete(key));
   return task;

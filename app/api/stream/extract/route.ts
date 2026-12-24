@@ -21,6 +21,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { extractOneMoviesStreams, fetchOneMoviesSourceByName, ONEMOVIES_ENABLED } from '@/app/lib/services/onemovies-extractor';
 import { extractVidSrcStreams, VIDSRC_ENABLED } from '@/app/lib/services/vidsrc-extractor';
+import { currentLane, forViewer } from '@/app/lib/services/lookup-lanes';
 import { extractVideasyStreams, fetchVideasySourceByName } from '@/app/lib/services/videasy-extractor';
 import { extractAnimeKaiStreams, fetchAnimeKaiSourceByName, isAnimeContent, ANIMEKAI_ENABLED } from '@/app/lib/services/animekai-extractor';
 import { extractMultiEmbedStreams, fetchMultiEmbedSourceByName, MULTI_EMBED_ENABLED } from '@/app/lib/services/multi-embed-extractor';
@@ -197,7 +198,12 @@ function evictOldestCacheEntry() {
  * - season: Season number (required for TV)
  * - episode: Episode number (required for TV)
  */
+/** `for=viewer`: somebody is waiting at the screen, so it goes ahead of downloads and sweeps. */
 export async function GET(request: NextRequest) {
+  return request.nextUrl.searchParams.get('for') === 'viewer' ? forViewer(() => extract(request)) : extract(request);
+}
+
+async function extract(request: NextRequest) {
   const startTime = Date.now();
 
   try {
@@ -205,7 +211,7 @@ export async function GET(request: NextRequest) {
     // RATE LIMITING - Prevent abuse and bandwidth exhaustion
     // ============================================================================
     const clientIP = getClientIP(request);
-    const rateLimit = checkRateLimit(clientIP);
+    const rateLimit = checkRateLimit(`${currentLane()}:${clientIP}`);
     
     if (!rateLimit.allowed) {
       console.warn(`[EXTRACT] Rate limit exceeded for IP: ${clientIP}`);
@@ -483,7 +489,9 @@ export async function GET(request: NextRequest) {
 
     // Check if there's already a pending request for this content
     // (Videasy shares equal lookups itself: joining here would tie this caller to the first one's signal)
-    if (provider !== 'videasy' && pendingRequests.has(cacheKey)) {
+    // (and a viewer never joins one that waits behind the downloads)
+    const shared = provider !== 'videasy' && currentLane() === 'rest';
+    if (shared && pendingRequests.has(cacheKey)) {
       console.log('[EXTRACT] Waiting for existing request to complete...');
       const sources = await pendingRequests.get(cacheKey)!;
 
@@ -907,7 +915,7 @@ export async function GET(request: NextRequest) {
       throw new Error('All providers failed - no working sources available');
     })();
 
-    if (provider !== 'videasy') pendingRequests.set(cacheKey, extractionPromise.then(r => r.sources));
+    if (shared) pendingRequests.set(cacheKey, extractionPromise.then(r => r.sources));
 
     try {
       // Extract with automatic fallback
@@ -915,7 +923,7 @@ export async function GET(request: NextRequest) {
       const { sources, provider: usedProvider } = result;
 
       // Remove from pending requests
-      pendingRequests.delete(cacheKey);
+      if (shared) pendingRequests.delete(cacheKey);
 
       // Evict old entries if cache is full
       evictOldestCacheEntry();
@@ -979,7 +987,7 @@ export async function GET(request: NextRequest) {
       });
     } catch (error) {
       // Remove from pending requests on error
-      pendingRequests.delete(cacheKey);
+      if (shared) pendingRequests.delete(cacheKey);
       throw error;
     }
 

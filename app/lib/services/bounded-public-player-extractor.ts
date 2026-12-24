@@ -8,6 +8,7 @@ import type { LookupAddress } from 'node:dns';
 import { isIP } from 'node:net';
 import { request as httpsRequest } from 'node:https';
 import type { BrowserServer, Page, Request } from 'playwright';
+import { createLine, currentLane } from './lookup-lanes';
 
 export interface PublicPlayerSource {
   quality: string; title: string; url: string; type: 'hls' | 'mp4';
@@ -205,15 +206,15 @@ export async function resolvePublicPlayer(config: PublicPlayerConfig, deadline =
 }
 
 /** Bound browser concurrency and coalesce identical requests across both adapters. */
-let queue: Promise<void> = Promise.resolve();
+const line = createLine();
 const inFlight = new Map<string, Promise<PublicPlayerResult>>();
-export function queuedPublicPlayer(key: string, config: PublicPlayerConfig): Promise<PublicPlayerResult> {
-  const existing = inFlight.get(key); if (existing) return existing;
+export function queuedPublicPlayer(name: string, config: PublicPlayerConfig): Promise<PublicPlayerResult> {
+  const key = `${currentLane()}:${name}`, existing = inFlight.get(key); if (existing) return existing;
   const started = Date.now();
-  const task = queue.then(() => Date.now() - started > DEADLINE_MS
+  const task = line.add<PublicPlayerResult>(() => Date.now() - started > DEADLINE_MS
     ? { success: false, sources: [], error: `${config.name}: resolver busy; retry shortly` }
     : resolvePublicPlayer(config, started + DEADLINE_MS));
-  queue = task.then(() => undefined, () => undefined); inFlight.set(key, task);
+  inFlight.set(key, task);
   void task.finally(() => inFlight.delete(key)); return task;
 }
 

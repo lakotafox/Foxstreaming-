@@ -8,6 +8,7 @@ import { access } from 'node:fs/promises';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import type { Browser, BrowserServer, Request } from 'playwright';
+import { createLine, currentLane } from './lookup-lanes';
 
 export interface VidyStream {
   quality: string;
@@ -33,7 +34,7 @@ const dubbedServers: Record<string, [string, string]> = {
   Delhi: ['hi', 'Hindi'], Cancun: ['es', 'Spanish'],
 };
 const browserHosts = new Set(['vidy.st', 'www.vidy.st', 'api.wecollege.net', 'db.wecollege.net']);
-let queue: Promise<void> = Promise.resolve();
+const line = createLine();
 const inFlight = new Map<string, SharedLookup>();
 const cancelled = (): VidyResult => ({ success: false, sources: [], error: 'Vidy lookup was cancelled' });
 
@@ -261,13 +262,13 @@ async function resolveInBrowser(tmdbId: string, type: 'movie' | 'tv', season: nu
   }
 }
 
-/** One ephemeral browser at a time; identical simultaneous requests share work, which stops once every asker has left. */
+/** A few ephemeral browsers at most (lookup-lanes.ts); identical simultaneous requests share work, which stops once every asker has left. */
 export function extractCurrentVidyStreams(tmdbId: string, type: 'movie' | 'tv', season?: number, episode?: number, preferredServer?: string, signal?: AbortSignal): Promise<VidyResult> {
   if (!/^\d{1,10}$/.test(tmdbId) || !['movie', 'tv'].includes(type) ||
       (type === 'tv' && (!Number.isInteger(season) || season! < 0 || !Number.isInteger(episode) || episode! < 1))) {
     return Promise.resolve({ success: false, sources: [], error: 'Invalid Vidy programme identifier' });
   }
-  const key = [tmdbId, type, season, episode, preferredServer].join(':');
+  const key = [currentLane(), tmdbId, type, season, episode, preferredServer].join(':');
   if (signal?.aborted) return Promise.resolve(cancelled());
   const lookup = inFlight.get(key) ?? startLookup(key, cancel => resolveInBrowser(tmdbId, type, season, episode, preferredServer, cancel));
   lookup.askers++;
@@ -288,12 +289,11 @@ export function extractCurrentVidyStreams(tmdbId: string, type: 'movie' | 'tv', 
 function startLookup(key: string, resolve: (cancel: AbortSignal) => Promise<VidyResult>): SharedLookup {
   const queuedAt = Date.now();
   const cancel = new AbortController();
-  const task = queue.then(() => {
+  const task = line.add<VidyResult>(() => {
     if (cancel.signal.aborted) return cancelled();
     if (Date.now() - queuedAt > DEADLINE_MS) return { success: false, sources: [], error: 'Vidy resolver is busy; please retry' };
     return resolve(cancel.signal);
   });
-  queue = task.then(() => undefined, () => undefined);
   const lookup: SharedLookup = { task, askers: 0, cancel };
   inFlight.set(key, lookup);
   void task.finally(() => { if (inFlight.get(key) === lookup) inFlight.delete(key); });

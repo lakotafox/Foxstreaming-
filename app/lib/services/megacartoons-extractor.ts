@@ -8,6 +8,7 @@ import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import type { Browser, BrowserServer } from 'playwright';
+import { createLine, currentLane } from './lookup-lanes';
 
 const SITE = 'https://www.megacartoons.net';
 const MEDIA_HOST = 'ww.megacartoons.net';
@@ -150,7 +151,7 @@ async function chromePath(): Promise<string | undefined> {
   }
   return undefined;
 }
-let queue: Promise<void> = Promise.resolve();
+const line = createLine();
 const inFlight = new Map<string, Promise<MegaCartoonsResult>>();
 async function resolveCartoon(tmdbId: string, season: number, episode: number, deadline: number): Promise<MegaCartoonsResult> {
   let browser: Browser | undefined; let server: BrowserServer | undefined;
@@ -205,13 +206,12 @@ export async function extractMegaCartoonsStreams(tmdbId: string, type: 'movie' |
   if (!/^\d+$/.test(tmdbId) || type !== 'tv' || !Number.isSafeInteger(season) || !Number.isSafeInteger(episode) || season! < 1 || episode! < 1) {
     return { success: false, sources: [], error: 'MegaCartoons supports numbered television episodes only' };
   }
-  const key = `${tmdbId}:${season}:${episode}`;
+  const key = `${currentLane()}:${tmdbId}:${season}:${episode}`;
   const existing = inFlight.get(key); if (existing) return existing;
   const deadline = Date.now() + TIMEOUT;
-  const work = queue.then(() => Date.now() >= deadline - 1500
+  const work = line.add<MegaCartoonsResult>(() => Date.now() >= deadline - 1500
     ? { success: false, sources: [], error: 'Cartoon resolver is busy; please retry' }
     : resolveCartoon(tmdbId, season!, episode!, deadline));
-  queue = work.then(() => undefined, () => undefined);
   const task: Promise<MegaCartoonsResult> = bounded(work, TIMEOUT + 1500).catch(() => ({
     success: false, sources: [], error: 'Cartoon resolver is busy; please retry',
   }));

@@ -8,6 +8,7 @@ import { createDecipheriv } from 'node:crypto';
 import { Agent, fetch as publicFetch } from 'undici';
 import type { BrowserServer, Request } from 'playwright';
 import type { PublicPlayerResult } from './bounded-public-player-extractor';
+import { createLine, currentLane } from './lookup-lanes';
 
 const SITE = 'https://streamingunity.fun';
 const PLAYER = 'https://vixcloud.cc';
@@ -18,7 +19,7 @@ type Identity = { id: number; slug: string; episodeId?: number };
 type AesKey = { url: string; iv: Buffer };
 export interface UnityPlaylistTarget { url: string; variant: boolean; key?: AesKey }
 const identities = new Map<string, { at: number; identity: Identity }>();
-let queue: Promise<void> = Promise.resolve();
+const line = createLine();
 const inFlight = new Map<string, Promise<PublicPlayerResult>>();
 
 function left(deadline: number, cap = 8000): number {
@@ -270,10 +271,10 @@ export function extractStreamingUnityStreams(tmdbId: string, type: 'movie' | 'tv
       (type === 'tv' && (!Number.isInteger(season) || season! < 1 || !Number.isInteger(episode) || episode! < 1))) {
     return Promise.resolve({ success: false, sources: [], error: 'Invalid StreamingUnity programme identifier' });
   }
-  const key = [tmdbId, type, season, episode].join(':');
+  const key = [currentLane(), tmdbId, type, season, episode].join(':');
   const existing = inFlight.get(key); if (existing) return existing;
   const deadline = Date.now() + BUDGET_MS;
-  const task = queue.then(() => resolve(tmdbId, type, season, episode, deadline));
-  queue = task.then(() => undefined, () => undefined); inFlight.set(key, task);
+  const task = line.add<PublicPlayerResult>(() => resolve(tmdbId, type, season, episode, deadline));
+  inFlight.set(key, task);
   void task.finally(() => inFlight.delete(key)); return task;
 }
