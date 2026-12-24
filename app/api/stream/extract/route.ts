@@ -62,7 +62,7 @@ async function getImdbId(tmdbId: string, type: 'movie' | 'tv'): Promise<string |
 // RATE LIMITING & ANTI-ABUSE
 // ============================================================================
 const RATE_LIMIT_WINDOW = 60 * 1000; // 1 minute
-const RATE_LIMIT_MAX_REQUESTS = 30; // 30 requests per minute per IP
+const RATE_LIMIT_MAX_REQUESTS = 240; // Only FOX TV on this Mac asks, for the whole family at once; one start is 2 to 4 lookups
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
 function getClientIP(request: NextRequest): string {
