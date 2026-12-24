@@ -64,18 +64,18 @@ async function relativeEpisode(tmdbId: string, type: 'movie' | 'tv', season?: nu
 
 export async function extractVideasyStreams(
   tmdbId: string, type: 'movie' | 'tv', season?: number, episode?: number,
-  _includeAllLanguages: boolean = true
+  _includeAllLanguages: boolean = true, signal?: AbortSignal
 ): Promise<VidyResult> {
-  return extractCurrentVidyStreams(tmdbId, type, season, await relativeEpisode(tmdbId, type, season, episode));
+  return extractCurrentVidyStreams(tmdbId, type, season, await relativeEpisode(tmdbId, type, season, episode), undefined, signal);
 }
 
 export async function fetchVideasySourceByName(
-  sourceName: string, tmdbId: string, type: 'movie' | 'tv', season?: number, episode?: number
+  sourceName: string, tmdbId: string, type: 'movie' | 'tv', season?: number, episode?: number, signal?: AbortSignal
 ): Promise<VidyStream | null> {
   const plainName = sourceName.replace(/^Vidy /, '').split(' (')[0];
   const server = VIDEASY_SOURCES.find(source => source.name === plainName);
   if (!server) return null;
   const result = await extractCurrentVidyStreams(tmdbId, type, season,
-    await relativeEpisode(tmdbId, type, season, episode), server.name);
+    await relativeEpisode(tmdbId, type, season, episode), server.name, signal);
   return result.sources[0] || null;
 }

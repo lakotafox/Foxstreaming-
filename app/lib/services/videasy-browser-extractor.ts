@@ -22,6 +22,7 @@ export interface VidyStream {
   refreshBeforeUse: true;
 }
 export interface VidyResult { success: boolean; sources: VidyStream[]; error?: string }
+interface SharedLookup { task: Promise<VidyResult>; askers: number; cancel: AbortController }
 
 const PLAYER = 'https://www.vidy.st';
 const DEADLINE_MS = 25_000;
@@ -33,7 +34,8 @@ const dubbedServers: Record<string, [string, string]> = {
 };
 const browserHosts = new Set(['vidy.st', 'www.vidy.st', 'api.wecollege.net', 'db.wecollege.net']);
 let queue: Promise<void> = Promise.resolve();
-const inFlight = new Map<string, Promise<VidyResult>>();
+const inFlight = new Map<string, SharedLookup>();
+const cancelled = (): VidyResult => ({ success: false, sources: [], error: 'Vidy lookup was cancelled' });
 
 export function isPublicMediaAddress(address: string): boolean {
   if (isIP(address) === 4) {
@@ -157,7 +159,7 @@ async function chromePath(): Promise<string | undefined> {
   return undefined;
 }
 
-async function resolveInBrowser(tmdbId: string, type: 'movie' | 'tv', season: number | undefined, episode: number | undefined, preferredServer?: string): Promise<VidyResult> {
+async function resolveInBrowser(tmdbId: string, type: 'movie' | 'tv', season: number | undefined, episode: number | undefined, preferredServer: string | undefined, cancel: AbortSignal): Promise<VidyResult> {
   const started = Date.now();
   const trace = (phase: string) => { if (process.env.FOXSTREAM_VIDY_DEBUG === '1') console.log('[Vidy]', phase, Date.now() - started); };
   const deadline = started + DEADLINE_MS;
@@ -183,6 +185,8 @@ async function resolveInBrowser(tmdbId: string, type: 'movie' | 'tv', season: nu
     let pending = Promise.resolve();
     let finish!: (result: VidyResult) => void;
     const result = new Promise<VidyResult>(resolve => { finish = resolve; });
+    if (cancel.aborted) return cancelled();
+    cancel.addEventListener('abort', () => { trace('cancelled'); finish(cancelled()); }, { once: true });
     timer = setTimeout(() => { trace('timeout'); finish({ success: false, sources: [], error: 'Vidy player did not produce verified media before the timeout' }); }, remaining(deadline, DEADLINE_MS));
 
     page.on('request', req => {
@@ -231,7 +235,8 @@ async function resolveInBrowser(tmdbId: string, type: 'movie' | 'tv', season: nu
       await route.continue().catch(() => undefined);
     });
     const path = type === 'movie' ? `/movie/${tmdbId}` : `/tv/${tmdbId}/${season}/${episode}`;
-    await page.goto(PLAYER + path, { waitUntil: 'domcontentloaded', timeout: remaining(deadline, 12000) });
+    // A cancelled lookup must not wait for the page to load.
+    await Promise.race([result, page.goto(PLAYER + path, { waitUntil: 'domcontentloaded', timeout: remaining(deadline, 12000) })]);
     trace('page ready');
     const resolved = await result;
     trace('resolution complete');
@@ -256,21 +261,41 @@ async function resolveInBrowser(tmdbId: string, type: 'movie' | 'tv', season: nu
   }
 }
 
-/** One ephemeral browser at a time; identical simultaneous requests share work. */
-export function extractCurrentVidyStreams(tmdbId: string, type: 'movie' | 'tv', season?: number, episode?: number, preferredServer?: string): Promise<VidyResult> {
+/** One ephemeral browser at a time; identical simultaneous requests share work, which stops once every asker has left. */
+export function extractCurrentVidyStreams(tmdbId: string, type: 'movie' | 'tv', season?: number, episode?: number, preferredServer?: string, signal?: AbortSignal): Promise<VidyResult> {
   if (!/^\d{1,10}$/.test(tmdbId) || !['movie', 'tv'].includes(type) ||
       (type === 'tv' && (!Number.isInteger(season) || season! < 0 || !Number.isInteger(episode) || episode! < 1))) {
     return Promise.resolve({ success: false, sources: [], error: 'Invalid Vidy programme identifier' });
   }
   const key = [tmdbId, type, season, episode, preferredServer].join(':');
-  const existing = inFlight.get(key);
-  if (existing) return existing;
+  if (signal?.aborted) return Promise.resolve(cancelled());
+  const lookup = inFlight.get(key) ?? startLookup(key, cancel => resolveInBrowser(tmdbId, type, season, episode, preferredServer, cancel));
+  lookup.askers++;
+  if (!signal) return lookup.task;
+  return new Promise((resolve, reject) => {
+    const leave = () => {
+      resolve(cancelled());
+      if (--lookup.askers > 0) return;
+      // Forget it first, so a new asker starts afresh instead of joining a cancelled lookup.
+      if (inFlight.get(key) === lookup) inFlight.delete(key);
+      lookup.cancel.abort();
+    };
+    signal.addEventListener('abort', leave, { once: true });
+    void lookup.task.then(resolve, reject).finally(() => signal.removeEventListener('abort', leave));
+  });
+}
+
+function startLookup(key: string, resolve: (cancel: AbortSignal) => Promise<VidyResult>): SharedLookup {
   const queuedAt = Date.now();
-  const task = queue.then(() => Date.now() - queuedAt > DEADLINE_MS
-    ? { success: false, sources: [], error: 'Vidy resolver is busy; please retry' }
-    : resolveInBrowser(tmdbId, type, season, episode, preferredServer));
+  const cancel = new AbortController();
+  const task = queue.then(() => {
+    if (cancel.signal.aborted) return cancelled();
+    if (Date.now() - queuedAt > DEADLINE_MS) return { success: false, sources: [], error: 'Vidy resolver is busy; please retry' };
+    return resolve(cancel.signal);
+  });
   queue = task.then(() => undefined, () => undefined);
-  inFlight.set(key, task);
-  void task.finally(() => inFlight.delete(key));
-  return task;
+  const lookup: SharedLookup = { task, askers: 0, cancel };
+  inFlight.set(key, lookup);
+  void task.finally(() => { if (inFlight.get(key) === lookup) inFlight.delete(key); });
+  return lookup;
 }

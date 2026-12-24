@@ -378,7 +378,7 @@ export async function GET(request: NextRequest) {
         source = await fetchMultiEmbedSourceByName(sourceName, tmdbId, type, season, episode);
         usedProvider = 'multiembed';
       } else if (provider === 'videasy' || sourceName.includes('(')) {
-        source = await fetchVideasySourceByName(sourceName, tmdbId, type, season, episode);
+        source = await fetchVideasySourceByName(sourceName, tmdbId, type, season, episode, request.signal);
         usedProvider = 'videasy';
       }
       
@@ -482,7 +482,8 @@ export async function GET(request: NextRequest) {
     }
 
     // Check if there's already a pending request for this content
-    if (pendingRequests.has(cacheKey)) {
+    // (Videasy shares equal lookups itself: joining here would tie this caller to the first one's signal)
+    if (provider !== 'videasy' && pendingRequests.has(cacheKey)) {
       console.log('[EXTRACT] Waiting for existing request to complete...');
       const sources = await pendingRequests.get(cacheKey)!;
 
@@ -635,7 +636,7 @@ export async function GET(request: NextRequest) {
         
         // Fallback to Videasy for anime if AnimeKai fails (only for auto-detected anime, not explicit requests)
         console.log('[EXTRACT] Falling back to Videasy for anime...');
-        const videasyResult = await extractVideasyStreams(tmdbId, type, season, episode, true);
+        const videasyResult = await extractVideasyStreams(tmdbId, type, season, episode, true, provider === 'videasy' ? request.signal : undefined);
         const workingSources = videasyResult.sources.filter(s => s.status === 'working');
         
         if (workingSources.length > 0) {
@@ -683,7 +684,7 @@ export async function GET(request: NextRequest) {
       // If explicitly requesting videasy, use it directly
       if (provider === 'videasy') {
         console.log('[EXTRACT] Using Videasy (explicit request)...');
-        const videasyResult = await extractVideasyStreams(tmdbId, type, season, episode);
+        const videasyResult = await extractVideasyStreams(tmdbId, type, season, episode, true, request.signal);
         
         if (videasyResult.sources.length > 0) {
           const workingSources = videasyResult.sources.filter(s => s.status === 'working');
@@ -906,7 +907,7 @@ export async function GET(request: NextRequest) {
       throw new Error('All providers failed - no working sources available');
     })();
 
-    pendingRequests.set(cacheKey, extractionPromise.then(r => r.sources));
+    if (provider !== 'videasy') pendingRequests.set(cacheKey, extractionPromise.then(r => r.sources));
 
     try {
       // Extract with automatic fallback
